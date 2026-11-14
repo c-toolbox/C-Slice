@@ -582,6 +582,8 @@ Kirigami.ApplicationWindow {
         Menu {
             title: qsTr("File")
             MenuItem { text: qsTr("Choose SGCT Configuration…"); icon.name: "document-open"; onTriggered: configDialog.open() }
+            MenuItem { text: qsTr("Choose Encoding Config…"); icon.name: "document-open"; onTriggered: encodingConfigDialog.open() }
+            MenuItem { text: qsTr("Edit Encoding Config…"); icon.name: "document-edit"; onTriggered: encodingConfigEditor.open() }
             MenuItem { text: isVideoInput() ? qsTr("Choose Left/Input Video…") : qsTr("Choose Left/Input Image(s)…"); icon.name: isVideoInput() ? "video-x-generic" : "insert-image"; enabled: !controller.sequenceIndexing; onTriggered: leftDialog.open() }
             MenuItem { text: isVideoInput() ? qsTr("Choose Right-Eye Video…") : qsTr("Choose Right-Eye Image(s)…"); icon.name: isVideoInput() ? "video-x-generic" : "insert-image"; enabled: controller.stereo && !controller.sequenceIndexing; onTriggered: rightDialog.open() }
             MenuItem { text: qsTr("Choose Output Directory…"); icon.name: "folder-open"; onTriggered: outputDialog.open() }
@@ -657,6 +659,29 @@ Kirigami.ApplicationWindow {
         nameFilters: isVideoInput() ? [ qsTr("Videos (*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.mpg *.mpeg)"), qsTr("All files (*)") ] : [ qsTr("Images (*.png *.jpg *.jpeg *.tga)"), qsTr("All files (*)") ]
         onAccepted: controller.rightInput = app.urlToPath(selectedFile)
     }
+    Component {
+        id: encodingConfigDialogComponent
+        FileDialog {
+            parentWindow: window
+            title: qsTr("Choose encoding config")
+            currentFolder: app.pathToUrl(controller.encodingConfigDialogFolder())
+            nameFilters: [ qsTr("Encoding configs (*.json)"), qsTr("All files (*)") ]
+            onAccepted: controller.encodingConfig = app.urlToPath(selectedFile)
+        }
+    }
+    Loader {
+        id: encodingConfigDialog
+        active: false
+        sourceComponent: encodingConfigDialogComponent
+
+        function open() {
+            active = false
+            active = true
+            if (item) {
+                item.open()
+            }
+        }
+    }
     FileDialog {
         id: parameterDialog
         parentWindow: window
@@ -681,6 +706,12 @@ Kirigami.ApplicationWindow {
     AudioMuxerDialog {
         id: audioMuxerDialog
         controller: window.controller
+    }
+
+    EncodingConfigDialog {
+        id: encodingConfigEditor
+        controller: window.controller
+        helpers: window
     }
 
     Kirigami.ApplicationWindow {
@@ -1288,7 +1319,9 @@ Kirigami.ApplicationWindow {
                                         CheckBox {
                                             Layout.fillWidth: true
                                             checked: modelData.enabled
-                                            text: modelData.name
+                                            text: modelData.encodingProfile.length > 0
+                                                ? qsTr("%1  —  %2 (%3)").arg(modelData.name).arg(modelData.encodingProfile).arg(modelData.codec)
+                                                : modelData.name
                                             onToggled: controller.setOutputEnabled(modelData.index, checked)
                                         }
                                     }
@@ -2081,6 +2114,47 @@ Kirigami.ApplicationWindow {
                                 enabled: !controller.runWithoutEncoding
                                 TextField { text: controller.parameterFile; Layout.fillWidth: true; onEditingFinished: controller.parameterFile = text }
                                 BrowseButton { dialog: parameterDialog; icon.name: "configure" }
+                            }
+
+                            FormLabel { text: qsTr("Encoding config"); enabled: !controller.runWithoutEncoding }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                enabled: !controller.runWithoutEncoding
+                                TextField {
+                                    text: controller.encodingConfig
+                                    placeholderText: qsTr("None (same encoding for all outputs)")
+                                    Layout.fillWidth: true
+                                    onEditingFinished: controller.encodingConfig = text
+                                    ToolTip.text: qsTr("JSON file that assigns named encodings to SGCT windows. Windows it does not list use the encoding settings above.")
+                                    ToolTip.visible: hovered
+                                }
+                                BrowseButton { dialog: encodingConfigDialog; icon.name: "document-open" }
+                                ToolButton {
+                                    icon.name: "document-edit"
+                                    icon.color: Kirigami.Theme.textColor
+                                    onClicked: encodingConfigEditor.open()
+                                    ToolTip.text: qsTr("Create or edit per-output encodings")
+                                    ToolTip.visible: hovered
+                                }
+                                ToolButton {
+                                    icon.name: "edit-clear"
+                                    icon.color: Kirigami.Theme.textColor
+                                    enabled: controller.encodingConfig.length > 0
+                                    onClicked: controller.encodingConfig = ""
+                                    ToolTip.text: qsTr("Use the encoding settings above for all outputs")
+                                    ToolTip.visible: hovered
+                                }
+                            }
+
+                            Kirigami.InlineMessage {
+                                Layout.fillWidth: true
+                                Layout.columnSpan: 2
+                                type: controller.encodingConfigStatus.indexOf("Could not") >= 0 || controller.encodingConfigStatus.indexOf("No SGCT window") >= 0
+                                    ? Kirigami.MessageType.Warning
+                                    : Kirigami.MessageType.Information
+                                visible: controller.encodingConfigStatus.length > 0 && !controller.runWithoutEncoding
+                                text: controller.encodingConfigStatus
+                                showCloseButton: false
                             }
 
                             Item { height: 1; width: 1 }

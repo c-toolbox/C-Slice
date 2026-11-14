@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "encodings": [
+    {
+      "name": "gui-preview",
+      "codec": "H264",
+      "container": ".mp4",
+      "quality": 23,
+      "preset": "fast",
+      "tune": "fastdecode",
+      "parameterFile": "",
+      "gopSizeSeconds": 1.0,
+      "useOnlyIframes": false
+    },
+    {
+      "name": "node-playback",
+      "codec": "Hap",
+      "parameterFile": "parameters/hap.json"
+    }
+  ],
+  "outputs": [
+    { "window": "GUI", "encoding": "gui-preview" },
+    { "windows": [ "Node1", "Node2", "Node3", "Node4", "Node5", "Node6" ], "encoding": "node-playback" }
+  ]
+}

@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -69,6 +70,20 @@ enum class SliceInputType {
     Video
 };
 
+struct EncodingSettings {
+    std::string codec = "H264";
+    int pixrate = 6;
+    int constantQuality = 23;
+    std::string preset = "ultrafast";
+    std::string libxTune = "fastdecode";
+    std::string nvencTune = "High quality";
+    bool nvencHardwareFrames = false;
+    int encodingBitDepth = 8;
+    std::string parameterFile;
+    bool useOnlyIframes = false;
+    int gopSize = 1;
+};
+
 struct SliceJob {
     SliceInputType inputType = SliceInputType::Image;
     std::optional<std::string> config;
@@ -79,8 +94,6 @@ struct SliceJob {
     int stop = 0;
     int steps = 1;
     int maxEncoderThreads = 16;
-    int pixrate = 6;
-    int constantQuality = 23;
     int frameRateNum = 1;
     int frameRateDen = 30;
     int inputFrameRateNum = 30;
@@ -112,18 +125,14 @@ struct SliceJob {
     double planeWidth = 0.0;
     double planeHeight = 0.0;
     std::uint8_t planeAspectRatio = 1;
-    std::string codec = "H264";
-    std::string preset = "ultrafast";
-    std::string libxTune = "fastdecode";
-    std::string nvencTune = "High quality";
-    bool nvencHardwareFrames = false;
-    int encodingBitDepth = 8;
-    std::string parameterFile;
+    // Encoding used for every output that has no per-output override.
+    EncodingSettings encoding;
+    // Per-output encoding overrides keyed by output identifier (window name or index),
+    // given on the command line as "-out-encoding <identifier> <encoding arguments...>".
+    std::map<std::string, EncodingSettings> outputEncodings;
     ImageErrorBehavior imageErrorBehavior = ImageErrorBehavior::Abort;
     VideoDecodingMode videoDecodingMode = VideoDecodingMode::Software;
     bool verifyOnly = false;
-    bool useOnlyIframes = false;
-    int gopSize = 1;
 };
 
 SliceJob job;
@@ -144,7 +153,14 @@ std::atomic_bool pauseRequested = false;
 bool loaderPauseApplied = false;
 double startTime = 0.0;
 std::chrono::steady_clock::time_point verificationStartTime;
-AVCodecID desiredCodec = AV_CODEC_ID_H264;
+// Encoding resolved per SGCT window, parallel to windowOutputs.
+struct WindowEncoding {
+    EncodingSettings settings;
+    AVCodecID codec = AV_CODEC_ID_H264;
+    bool movie = true;
+};
+std::vector<WindowEncoding> windowEncodings;
+// True when at least one requested output encodes a movie (as opposed to still images).
 bool movieOutput = true;
 std::vector<CSlice::SliceRenderer::WarpWindowConfig> warpWindowConfigs;
 
@@ -456,14 +472,39 @@ bool isNvencEncoderName(const std::string &encoderName)
     return encoderName == "h264_nvenc" || encoderName == "hevc_nvenc";
 }
 
-bool isNvencCodec(const SliceJob &j)
+bool isNvencCodec(const EncodingSettings &settings)
 {
-    return isNvencEncoderName(hardwareEncoderName(j.codec));
+    return isNvencEncoderName(hardwareEncoderName(settings.codec));
 }
 
 bool hasValue(const std::vector<std::string> &arguments, size_t index)
 {
     return index + 1 < arguments.size();
+}
+
+const EncodingSettings &encodingForOutput(const std::string &identifier)
+{
+    const auto it = job.outputEncodings.find(identifier);
+    return it != job.outputEncodings.end() ? it->second : job.encoding;
+}
+
+WindowEncoding resolveWindowEncoding(const EncodingSettings &settings)
+{
+    WindowEncoding result;
+    result.settings = settings;
+    result.codec = CSlice::codecIdFromName(settings.codec);
+    result.movie = CSlice::isMovieCodec(result.codec);
+    return result;
+}
+
+bool anyActiveNvencOutput()
+{
+    for (std::size_t i = 0; i < windowOutputs.size() && i < windowEncodings.size(); ++i) {
+        if (windowOutputs[i].active() && windowEncodings[i].movie && isNvencCodec(windowEncodings[i].settings)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool isUnsignedInteger(std::string_view value)
@@ -653,12 +694,74 @@ void reportProgress(bool force = false)
     lastProgressReportTime = elapsed;
 }
 
+// Parses one encoding argument at arguments[i] into settings. Returns false (without
+// advancing i) when the argument is not an encoding argument.
+bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i, EncodingSettings &settings)
+{
+    const std::string &arg = arguments[i];
+    if (arg == "-codec" && hasValue(arguments, i)) {
+        settings.codec = arguments[++i];
+    }
+    else if (arg == "-pixrate" && hasValue(arguments, i)) {
+        settings.pixrate = std::max(1, toInt(arguments[++i], settings.pixrate));
+    }
+    else if (arg == "-constantquality" && hasValue(arguments, i)) {
+        settings.constantQuality = std::clamp(toInt(arguments[++i], settings.constantQuality), 0, 51);
+    }
+    else if (arg == "-preset" && hasValue(arguments, i)) {
+        settings.preset = arguments[++i];
+    }
+    else if (arg == "-libx-tune" && hasValue(arguments, i)) {
+        settings.libxTune = arguments[++i];
+    }
+    else if (arg == "-nvenc-tune" && hasValue(arguments, i)) {
+        settings.nvencTune = arguments[++i];
+    }
+    else if (arg == "-nvenc-hardware-frames") {
+        settings.nvencHardwareFrames = true;
+    }
+    else if (arg == "-use-only-iframes") {
+        settings.useOnlyIframes = true;
+    }
+    else if (arg == "-gop-size" && hasValue(arguments, i)) {
+        settings.gopSize = std::clamp(toInt(arguments[++i], settings.gopSize), 1, 60);
+    }
+    else if (arg == "-encoding-bit-depth" && hasValue(arguments, i)) {
+        settings.encodingBitDepth = toInt(arguments[++i], settings.encodingBitDepth) >= 10 ? 10 : 8;
+    }
+    else if (arg == "-parameterFile" && hasValue(arguments, i)) {
+        settings.parameterFile = arguments[++i];
+    }
+    else {
+        return false;
+    }
+    return true;
+}
+
 SliceJob parseSliceArguments(const std::vector<std::string> &arguments)
 {
     SliceJob parsed;
+    // While set, encoding arguments apply to this output's override instead of the global
+    // encoding. The scope ends at the first argument that is not an encoding argument.
+    std::optional<std::string> encodingScope;
 
     for (size_t i = 0; i < arguments.size(); ++i) {
         const std::string &arg = arguments[i];
+        if (arg == "-out-encoding" && hasValue(arguments, i)) {
+            encodingScope = arguments[++i];
+            // A per-output encoding starts from defaults, not from the global encoding,
+            // so it is fully described by the arguments that follow.
+            parsed.outputEncodings[*encodingScope] = EncodingSettings{};
+            continue;
+        }
+        if (encodingScope && parseEncodingArgument(arguments, i, parsed.outputEncodings[*encodingScope])) {
+            continue;
+        }
+        encodingScope.reset();
+        if (parseEncodingArgument(arguments, i, parsed.encoding)) {
+            continue;
+        }
+
         if (arg == "--config" && hasValue(arguments, i)) {
             parsed.config = arguments[++i];
         }
@@ -698,12 +801,6 @@ SliceJob parseSliceArguments(const std::vector<std::string> &arguments)
         }
         else if (arg == "-no-readback") {
             parsed.noReadback = true;
-        }
-        else if (arg == "-pixrate" && hasValue(arguments, i)) {
-            parsed.pixrate = std::max(1, toInt(arguments[++i], parsed.pixrate));
-        }
-        else if (arg == "-constantquality" && hasValue(arguments, i)) {
-            parsed.constantQuality = std::clamp(toInt(arguments[++i], parsed.constantQuality), 0, 51);
         }
         else if (arg == "-framerate" && i + 2 < arguments.size()) {
             parsed.frameRateNum = std::max(1, toInt(arguments[++i], parsed.frameRateNum));
@@ -757,33 +854,6 @@ SliceJob parseSliceArguments(const std::vector<std::string> &arguments)
             parsed.planeWidth = std::max(0.0, toDouble(arguments[++i], parsed.planeWidth));
             parsed.planeHeight = std::max(0.0, toDouble(arguments[++i], parsed.planeHeight));
             parsed.planeAspectRatio = static_cast<std::uint8_t>(std::clamp(toInt(arguments[++i], parsed.planeAspectRatio), 0, 2));
-        }
-        else if (arg == "-codec" && hasValue(arguments, i)) {
-            parsed.codec = arguments[++i];
-        }
-        else if (arg == "-preset" && hasValue(arguments, i)) {
-            parsed.preset = arguments[++i];
-        }
-        else if (arg == "-libx-tune" && hasValue(arguments, i)) {
-            parsed.libxTune = arguments[++i];
-        }
-        else if (arg == "-nvenc-tune" && hasValue(arguments, i)) {
-            parsed.nvencTune = arguments[++i];
-        }
-        else if (arg == "-nvenc-hardware-frames") {
-            parsed.nvencHardwareFrames = true;
-        }
-        else if (arg == "-use-only-iframes") {
-            parsed.useOnlyIframes = true;
-        }
-        else if (arg == "-gop-size" && hasValue(arguments, i)) {
-            parsed.gopSize = std::clamp(toInt(arguments[++i], parsed.gopSize), 1, 60);
-        }
-        else if (arg == "-encoding-bit-depth" && hasValue(arguments, i)) {
-            parsed.encodingBitDepth = toInt(arguments[++i], parsed.encodingBitDepth) >= 10 ? 10 : 8;
-        }
-        else if (arg == "-parameterFile" && hasValue(arguments, i)) {
-            parsed.parameterFile = arguments[++i];
         }
         else if (arg == "-image-error-behavior" && hasValue(arguments, i)) {
             parsed.imageErrorBehavior = imageErrorBehaviorFromString(arguments[++i]);
@@ -1270,7 +1340,7 @@ void postDraw()
     }
 
     if (job.noReadback) {
-        if (movieOutput && !job.noEncode && isNvencCodec(job)) {
+        if (movieOutput && !job.noEncode && anyActiveNvencOutput()) {
             std::cerr << "NVENC without OpenGL readback requires OpenGL/CUDA interop, which is not available in this build yet. The CUDA hardware-frame option only accelerates FFmpeg's NVENC input path after readback. Disable Run without readback or Run without encoding.\n";
             fatalEncodingError = true;
         }
@@ -1321,7 +1391,8 @@ void postDraw()
         }
         ++activeOutputCount;
 
-        if (movieOutput && !job.noReadback) {
+        const WindowEncoding &windowEncoding = windowEncodings[i];
+        if (windowEncoding.movie) {
             if (!output.blitReadback(*windows[i], currentFrameIndex, capturedFrames)) {
                 std::cerr << std::format("Failed to blit and queue movie readback for window {} source frame {}\n", i, currentFrameIndex);
                 fatalEncodingError = true;
@@ -1340,11 +1411,11 @@ void postDraw()
                 std::filesystem::create_directories(frameOutput.parent_path());
             }
             if (!CSlice::SliceEncoder::encodeStill(frameOutput,
-                    desiredCodec,
+                    windowEncoding.codec,
                     output.resolution().x,
                     output.resolution().y,
                     output.pixels().data(),
-                    job.parameterFile))
+                    windowEncoding.settings.parameterFile))
             {
                 std::cerr << std::format("Failed to write image output '{}'\n", frameOutput.string());
                 fatalEncodingError = true;
@@ -1506,6 +1577,8 @@ void initializeEncoders()
     const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
     windowOutputs.clear();
     windowOutputs.resize(windows.size());
+    windowEncodings.clear();
+    windowEncodings.resize(windows.size(), resolveWindowEncoding(job.encoding));
 
     for (const std::pair<std::string, std::string> &outputSpec : job.outputs) {
         const std::string &identifier = outputSpec.first;
@@ -1541,6 +1614,13 @@ void initializeEncoders()
             continue;
         }
 
+        const EncodingSettings &encoding = encodingForOutput(identifier);
+        windowEncodings[*outputIndex] = resolveWindowEncoding(encoding);
+        const WindowEncoding &windowEncoding = windowEncodings[*outputIndex];
+        if (job.outputEncodings.contains(identifier)) {
+            std::cout << std::format("Output '{}' uses per-output encoding: codec {}\n", identifier, encoding.codec) << std::flush;
+        }
+
         CSlice::SliceCaptureOutput& output = windowOutputs[*outputIndex];
         output.configure(
             outputPath,
@@ -1552,7 +1632,7 @@ void initializeEncoders()
             std::filesystem::create_directories(output.outputPath().parent_path());
         }
 
-        if (!movieOutput) {
+        if (!windowEncoding.movie) {
             continue;
         }
         if (job.noEncode) {
@@ -1560,22 +1640,22 @@ void initializeEncoders()
         }
 
         CSlice::SliceCaptureOutput::EncoderOptions options;
-        options.codec = desiredCodec;
-        options.hardwareEncoderName = hardwareEncoderName(job.codec);
+        options.codec = windowEncoding.codec;
+        options.hardwareEncoderName = hardwareEncoderName(encoding.codec);
         options.frameRateNum = job.frameRateNum;
         options.frameRateDen = job.frameRateDen;
         options.inputFrameRateNum = job.inputFrameRateNum;
         options.inputFrameRateDen = job.inputFrameRateDen;
-        options.constantQuality = job.constantQuality;
-        options.preset = job.preset;
-        options.libxTune = job.libxTune;
-        options.nvencTune = job.nvencTune;
-        options.nvencHardwareFrames = job.nvencHardwareFrames;
-        options.encodingBitDepth = job.encodingBitDepth;
-        options.parameterFile = job.parameterFile;
-        options.useOnlyIframes = (job.useOnlyIframes);
-        options.gopSize = job.gopSize;
-        options.pixrate = job.pixrate;
+        options.constantQuality = encoding.constantQuality;
+        options.preset = encoding.preset;
+        options.libxTune = encoding.libxTune;
+        options.nvencTune = encoding.nvencTune;
+        options.nvencHardwareFrames = encoding.nvencHardwareFrames;
+        options.encodingBitDepth = encoding.encodingBitDepth;
+        options.parameterFile = encoding.parameterFile;
+        options.useOnlyIframes = encoding.useOnlyIframes;
+        options.gopSize = encoding.gopSize;
+        options.pixrate = encoding.pixrate;
         options.maxEncoderThreads = static_cast<unsigned int>(job.maxEncoderThreads);
 
         if (!output.initializeMovie(*windows[*outputIndex], options)) {
@@ -1632,15 +1712,19 @@ int CSlice::Node::run(int argc, char **argv)
     externalConnected = false;
     pauseRequested = false;
     loaderPauseApplied = false;
-    desiredCodec = CSlice::codecIdFromName(job.codec);
-    movieOutput = CSlice::isMovieCodec(desiredCodec);
+    movieOutput = CSlice::isMovieCodec(CSlice::codecIdFromName(job.encoding.codec));
+    if (!job.outputs.empty()) {
+        movieOutput = std::any_of(job.outputs.begin(), job.outputs.end(), [](const auto &outputSpec) {
+            return CSlice::isMovieCodec(CSlice::codecIdFromName(encodingForOutput(outputSpec.first).codec));
+        });
+    }
 
     std::cout << "C-Slice node mode\n";
     std::cout << "FFmpeg " << CSlice::FFmpegProbe::versionString().toStdString() << "\n";
     std::cout << "Mapping: " << mappingModeString(job.mappingMode)
               << ", radius: " << job.surfaceRadius << " cm"
               << ", FOV: " << job.surfaceFov << " deg"
-              << ", codec: " << job.codec << "\n";
+              << ", codec: " << job.encoding.codec << "\n";
     std::cout << "Input type: " << inputTypeString(job.inputType) << "\n";
     std::cout << "Layers: left " << (job.inputType == SliceInputType::Video ? "Video" : "Image");
     if (!job.right.empty()) {

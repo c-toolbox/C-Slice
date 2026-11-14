@@ -67,6 +67,7 @@ Dialog {
         nvencHardwareFramesCheck.checked = SliceSettings.nvencHardwareFrames
         bitDepthCombo.currentIndex = SliceSettings.encodingBitDepth >= 10 ? 1 : 0
         paramFileField.text = SliceSettings.paramFile
+        encodingConfigField.text = SliceSettings.encodingConfig
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.preferNtscOutputFrameRates
         preferMatroskaCheck.checked = SliceSettings.preferMatroska
         openCOpyCheck.checked = SliceSettings.openCOpyAfterSlice
@@ -114,6 +115,7 @@ Dialog {
         SliceSettings.cQ = cqSpin.value
         SliceSettings.qScale = qscaleSpin.value
         SliceSettings.paramFile = paramFileField.text
+        SliceSettings.encodingConfig = encodingConfigField.text
         SliceSettings.preferNtscOutputFrameRates = preferNtscOutputFrameRatesCheck.checked
         SliceSettings.preferMatroska = preferMatroskaCheck.checked
         SliceSettings.openCOpyAfterSlice = openCOpyCheck.checked
@@ -169,6 +171,7 @@ Dialog {
         nvencHardwareFramesCheck.checked = SliceSettings.defaultNvencHardwareFramesValue
         bitDepthCombo.currentIndex = SliceSettings.defaultEncodingBitDepthValue >= 10 ? 1 : 0
         paramFileField.text = ""
+        encodingConfigField.text = ""
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.defaultPreferNtscOutputFrameRatesValue
         preferMatroskaCheck.checked = SliceSettings.defaultPreferMatroskaValue
         openCOpyCheck.checked = SliceSettings.defaultOpenCOpyAfterSliceValue
@@ -221,6 +224,7 @@ Dialog {
         cqSpin.value = root.controller.cq
         qscaleSpin.value = root.controller.qscale
         paramFileField.text = root.controller.parameterFile
+        encodingConfigField.text = root.controller.encodingConfig
         preferNtscOutputFrameRatesCheck.checked = root.controller.preferNtscOutputFrameRates
         preferMatroskaCheck.checked = root.controller.preferMatroska
         encoderThreadsSpin.value = root.controller.maxEncoderThreads
@@ -352,6 +356,7 @@ Dialog {
             "CQ": cqSpin.value,
             "QScale": qscaleSpin.value,
             "ParamFile": paramFileField.text,
+            "EncodingConfig": encodingConfigField.text,
             "PreferNtscOutputFrameRates": preferNtscOutputFrameRatesCheck.checked,
             "PreferMatroska": preferMatroskaCheck.checked,
             "MaxEncoderThreads": encoderThreadsSpin.value,
@@ -407,6 +412,7 @@ Dialog {
         if (values.FrameRateDen !== undefined) frameRateDenSpin.value = Number(values.FrameRateDen)
         if (values.FrameRate !== undefined || values.FrameRateNum !== undefined || values.FrameRateDen !== undefined) frameRatePresetCombo.currentIndex = frameRatePresetIndex(frameRateNumSpin.value, frameRateDenSpin.value)
         if (values.ParamFile !== undefined) paramFileField.text = values.ParamFile
+        if (values.EncodingConfig !== undefined) encodingConfigField.text = values.EncodingConfig
         if (values.PreferNtscOutputFrameRates !== undefined) preferNtscOutputFrameRatesCheck.checked = values.PreferNtscOutputFrameRates === true || values.PreferNtscOutputFrameRates === "true" || values.PreferNtscOutputFrameRates === "1"
         if (values.PreferMatroska !== undefined) preferMatroskaCheck.checked = values.PreferMatroska === true || values.PreferMatroska === "true" || values.PreferMatroska === "1"
         if (values.MaxEncoderThreads !== undefined) encoderThreadsSpin.value = Number(values.MaxEncoderThreads)
@@ -447,6 +453,14 @@ Dialog {
         currentFolder: app.pathToUrl(app.sliceDataPath("parameters"))
         nameFilters: [ qsTr("JSON files (*.json)"), qsTr("All files (*)") ]
         onAccepted: paramFileField.text = app.urlToPath(selectedFile)
+    }
+    FileDialog {
+        id: encodingConfigDialog
+        parentWindow: root.Window.window
+        title: qsTr("Choose encoding config")
+        currentFolder: app.pathToUrl(app.sliceDataPath("encodings"))
+        nameFilters: [ qsTr("Encoding configs (*.json)"), qsTr("All files (*)") ]
+        onAccepted: encodingConfigField.text = app.urlToPath(selectedFile)
     }
     FolderDialog {
         id: firstLeftInputLocationDialog
@@ -747,6 +761,19 @@ Dialog {
                     icon.name: "configure"
                     icon.color: Kirigami.Theme.textColor
                     onClicked: paramFileDialog.open()
+                }
+
+                TextField {
+                    id: encodingConfigField
+                    Kirigami.FormData.label: qsTr("Encoding config:")
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("None (same encoding for all outputs)")
+                }
+                Button {
+                    text: qsTr("Browse encoding configs…")
+                    icon.name: "document-open"
+                    icon.color: Kirigami.Theme.textColor
+                    onClicked: encodingConfigDialog.open()
                 }
 
                 CheckBox {

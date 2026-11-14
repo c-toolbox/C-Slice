@@ -157,6 +157,10 @@
       <label>Default FFmpeg parameter file.</label>
       <default></default>
     </entry>
+    <entry name="EncodingConfig" type="String">
+      <label>Encoding config JSON that assigns encodings per SGCT window output. Empty uses the UI encoding for all outputs.</label>
+      <default></default>
+    </entry>
     <entry name="FirstLeftInputLocation" type="String">
       <label>Folder to open first for left/input image selection.</label>
       <default></default>

@@ -99,7 +99,8 @@ QString configuredSlicePath(QString path, const QString &fallbackRelativePath)
     if (relativePath.startsWith(QStringLiteral("data/"))) {
         relativePath.remove(0, QStringLiteral("data/").size());
     }
-    if (relativePath.startsWith(QStringLiteral("configs/")) || relativePath.startsWith(QStringLiteral("parameters/"))) {
+    if (relativePath.startsWith(QStringLiteral("configs/")) || relativePath.startsWith(QStringLiteral("parameters/")) ||
+        relativePath.startsWith(QStringLiteral("encodings/"))) {
         return defaultSliceDataPath(relativePath);
     }
 
@@ -471,7 +472,7 @@ bool writeSettingsFile(const QString &path, const QVariantMap &values)
         QStringLiteral("ImageBufferingThreadCount"), QStringLiteral("CaptureGpuSlots"), QStringLiteral("ImageErrorBehavior"), QStringLiteral("Codec"),
         QStringLiteral("FrameRateNum"), QStringLiteral("FrameRateDen"), QStringLiteral("SoftwarePreset"), QStringLiteral("NvencPreset"), QStringLiteral("LibxTune"), QStringLiteral("NvencTune"), QStringLiteral("NvencHardwareFrames"),
         QStringLiteral("EncodingBitDepth"), QStringLiteral("CRF"), QStringLiteral("CQ"), QStringLiteral("QScale"),
-        QStringLiteral("ParamFile"), QStringLiteral("FirstLeftInputLocation"),
+        QStringLiteral("ParamFile"), QStringLiteral("EncodingConfig"), QStringLiteral("FirstLeftInputLocation"),
         QStringLiteral("FirstRightInputLocation"), QStringLiteral("FirstOutputDirectoryLocation"), QStringLiteral("PreferMatroska"),
         QStringLiteral("UseOnlyIframes"), QStringLiteral("GopSizeSeconds")
     };
@@ -522,6 +523,7 @@ void applySystemSettingsFile()
     if (values.contains(QStringLiteral("CQ"))) SliceSettings::setCQ(mapInt(values, QStringLiteral("CQ"), SliceSettings::cQ()));
     if (values.contains(QStringLiteral("QScale"))) SliceSettings::setQScale(mapInt(values, QStringLiteral("QScale"), SliceSettings::qScale()));
     if (values.contains(QStringLiteral("ParamFile"))) SliceSettings::setParamFile(values.value(QStringLiteral("ParamFile")).toString());
+    if (values.contains(QStringLiteral("EncodingConfig"))) SliceSettings::setEncodingConfig(values.value(QStringLiteral("EncodingConfig")).toString());
     if (values.contains(QStringLiteral("FirstLeftInputLocation"))) SliceSettings::setFirstLeftInputLocation(values.value(QStringLiteral("FirstLeftInputLocation")).toString());
     if (values.contains(QStringLiteral("FirstRightInputLocation"))) SliceSettings::setFirstRightInputLocation(values.value(QStringLiteral("FirstRightInputLocation")).toString());
     if (values.contains(QStringLiteral("FirstOutputDirectoryLocation"))) SliceSettings::setFirstOutputDirectoryLocation(values.value(QStringLiteral("FirstOutputDirectoryLocation")).toString());
@@ -1742,6 +1744,9 @@ QVariantList SliceController::outputs() const
         output.insert(QStringLiteral("channel"), outputIdentifier(i));
         output.insert(QStringLiteral("identifier"), outputIdentifier(i));
         output.insert(QStringLiteral("enabled"), outputEnabled(i));
+        const OutputEncoding encoding = encodingForOutput(outputIdentifier(i));
+        output.insert(QStringLiteral("encodingProfile"), encoding.profileName);
+        output.insert(QStringLiteral("codec"), encoding.codec);
         result << output;
     }
     return result;
@@ -2226,7 +2231,246 @@ void SliceController::setParameterFile(const QString &parameterFile)
     if (m_parameterFile == value) return;
     m_parameterFile = value;
     Q_EMIT parameterFileChanged();
+    Q_EMIT outputsChanged();
     notifyCommandChanged();
+}
+
+QString SliceController::encodingConfig() const { return m_encodingConfig; }
+void SliceController::setEncodingConfig(const QString &encodingConfig)
+{
+    const QString value = relativePathIfInWorkingDirectory(normalizedPath(encodingConfig));
+    if (m_encodingConfig == value) return;
+    m_encodingConfig = value;
+    reloadEncodingConfig();
+}
+
+void SliceController::reloadEncodingConfig()
+{
+    m_encodingConfigData = CSlice::EncodingConfig();
+    m_encodingConfigStatus.clear();
+    if (!m_encodingConfig.isEmpty()) {
+        const QString path = configuredSlicePath(m_encodingConfig, QStringLiteral("encodings"));
+        m_encodingConfigData = CSlice::EncodingConfig::load(path);
+        for (const QString &error : m_encodingConfigData.errors()) {
+            appendLog(error);
+        }
+        if (!m_encodingConfigData.isValid()) {
+            m_encodingConfigStatus = QStringLiteral("Could not load encoding config. All outputs use the encoding settings above.");
+        }
+        else {
+            appendLog(QStringLiteral("Loaded encoding config with %1 encoding(s): %2")
+                .arg(m_encodingConfigData.encodings().size())
+                .arg(cleanNativePath(path)));
+        }
+    }
+    Q_EMIT encodingConfigChanged();
+    Q_EMIT outputsChanged();
+    notifyCommandChanged();
+}
+
+QString SliceController::encodingConfigStatus() const
+{
+    if (m_encodingConfig.isEmpty() || !m_encodingConfigStatus.isEmpty()) {
+        return m_encodingConfigStatus;
+    }
+
+    QStringList assignments;
+    for (int i = 0; i < m_outputCount; ++i) {
+        const QString identifier = outputIdentifier(i);
+        const OutputEncoding encoding = encodingForOutput(identifier);
+        if (!encoding.profileName.isEmpty()) {
+            assignments << QStringLiteral("%1: %2 (%3)").arg(identifier, encoding.profileName, encoding.codec);
+        }
+    }
+    QStringList unknownWindows;
+    for (const QString &window : m_encodingConfigData.mappedWindows()) {
+        if (!m_outputNames.contains(window)) {
+            unknownWindows << window;
+        }
+    }
+    unknownWindows.sort();
+
+    QString status = assignments.isEmpty()
+        ? QStringLiteral("No SGCT window in the current config matches the encoding config; all outputs use the encoding settings above.")
+        : QStringLiteral("Per-output encoding: %1. Other outputs use the encoding settings above.").arg(assignments.join(QStringLiteral(", ")));
+    if (!unknownWindows.isEmpty()) {
+        status += QStringLiteral(" Not in SGCT config: %1.").arg(unknownWindows.join(QStringLiteral(", ")));
+    }
+    return status;
+}
+
+QString SliceController::encodingConfigDialogFolder() const
+{
+    if (!m_encodingConfig.isEmpty()) {
+        const QFileInfo info(configuredSlicePath(m_encodingConfig, QStringLiteral("encodings")));
+        if (info.isAbsolute() && QDir(info.absolutePath()).exists()) {
+            return QDir::toNativeSeparators(info.absolutePath());
+        }
+    }
+    return defaultSliceDataPath(QStringLiteral("encodings"));
+}
+
+QString SliceController::encodingConfigPath() const
+{
+    return m_encodingConfig.isEmpty() ? QString() : cleanNativePath(configuredSlicePath(m_encodingConfig, QStringLiteral("encodings")));
+}
+
+QStringList SliceController::containerSuffixesForCodec(const QString &codec) const
+{
+    return outputContainerSuffixesForCodec(codec);
+}
+
+QVariantMap SliceController::loadEncodingConfigDocument(const QString &path) const
+{
+    const QString filePath = path.trimmed().isEmpty() ? encodingConfigPath() : path;
+    if (filePath.isEmpty()) {
+        return {};
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    return document.isObject() ? document.object().toVariantMap() : QVariantMap();
+}
+
+QString SliceController::saveEncodingConfigDocument(const QString &path, const QVariantMap &document)
+{
+    const QString filePath = normalizedPath(path);
+    if (filePath.isEmpty()) {
+        return QStringLiteral("No file name given.");
+    }
+    QDir().mkpath(QFileInfo(filePath).absolutePath());
+
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly) ||
+        file.write(QJsonDocument(QJsonObject::fromVariantMap(document)).toJson(QJsonDocument::Indented)) < 0 ||
+        !file.commit()) {
+        const QString error = QStringLiteral("Failed to save encoding config: %1").arg(cleanNativePath(filePath));
+        appendLog(error);
+        return error;
+    }
+    appendLog(QStringLiteral("Saved encoding config: %1").arg(cleanNativePath(filePath)));
+
+    const QString value = relativePathIfInWorkingDirectory(filePath);
+    if (m_encodingConfig != value) {
+        m_encodingConfig = value;
+    }
+    // Reload even when the path is unchanged, since the file contents changed.
+    reloadEncodingConfig();
+    return QString();
+}
+
+SliceController::OutputEncoding SliceController::uiEncoding() const
+{
+    OutputEncoding encoding;
+    encoding.codec = m_codec;
+    encoding.containerSuffix = outputContainerSuffix();
+    encoding.preset = preset();
+    encoding.libxTune = m_libxTune;
+    encoding.nvencTune = m_nvencTune;
+    encoding.nvencHardwareFrames = m_nvencHardwareFrames;
+    encoding.encodingBitDepth = m_encodingBitDepth;
+    encoding.pixrate = m_pixrate;
+    encoding.constantQuality = constantQuality();
+    encoding.parameterFile = m_parameterFile.isEmpty() ? QString() : configuredSlicePath(m_parameterFile, QStringLiteral("parameters"));
+    encoding.useOnlyIframes = m_useOnlyIframes;
+    encoding.gopSizeSeconds = m_gopSizeSeconds;
+    return encoding;
+}
+
+SliceController::OutputEncoding SliceController::encodingForOutput(const QString &identifier) const
+{
+    OutputEncoding encoding = uiEncoding();
+    const CSlice::EncodingProfile *profile = m_encodingConfigData.profileForWindow(identifier);
+    if (!profile) {
+        return encoding;
+    }
+
+    // Values the profile does not set fall back to the UI value that matches the
+    // profile's codec (e.g. CQ and the NVENC preset for an NVENC profile).
+    encoding.profileName = profile->name;
+    if (profile->codec && !profile->codec->isEmpty()) {
+        encoding.codec = *profile->codec;
+    }
+    const bool nvenc = isNvencCodecName(encoding.codec);
+    const bool crf = isCrfCodecName(encoding.codec);
+
+    const QStringList suffixes = outputContainerSuffixesForCodec(encoding.codec);
+    if (profile->container && suffixes.contains(*profile->container)) {
+        encoding.containerSuffix = *profile->container;
+    }
+    else if (!suffixes.contains(encoding.containerSuffix)) {
+        encoding.containerSuffix = m_preferMatroska && suffixes.contains(QStringLiteral(".mkv"))
+            ? QStringLiteral(".mkv")
+            : (suffixes.isEmpty() ? QString() : suffixes.first());
+    }
+
+    encoding.preset = profile->preset.value_or(nvenc ? m_nvencPreset : m_softwarePreset);
+    if (profile->tune) {
+        (nvenc ? encoding.nvencTune : encoding.libxTune) = *profile->tune;
+    }
+    encoding.constantQuality = std::clamp(profile->quality.value_or(nvenc ? m_cq : (crf ? m_crf : m_qscale)), 0, 51);
+    encoding.pixrate = std::max(1, profile->pixrate.value_or(m_pixrate));
+    encoding.encodingBitDepth = profile->bitDepth.value_or(m_encodingBitDepth) >= 10 ? 10 : 8;
+    encoding.nvencHardwareFrames = profile->nvencHardwareFrames.value_or(m_nvencHardwareFrames);
+    encoding.useOnlyIframes = profile->useOnlyIframes.value_or(m_useOnlyIframes);
+    encoding.gopSizeSeconds = std::max(0.0, profile->gopSizeSeconds.value_or(m_gopSizeSeconds));
+    if (profile->parameterFile) {
+        const QString relativeToConfig = m_encodingConfigData.resolveRelativePath(*profile->parameterFile);
+        encoding.parameterFile = profile->parameterFile->isEmpty()
+            ? QString()
+            : (!relativeToConfig.isEmpty() ? relativeToConfig : configuredSlicePath(*profile->parameterFile, QStringLiteral("parameters")));
+    }
+    return encoding;
+}
+
+bool SliceController::anyEnabledMovieOutput() const
+{
+    for (int i = 0; i < m_outputCount; ++i) {
+        if (outputEnabled(i) && isMovieCodecName(encodingForOutput(outputIdentifier(i)).codec)) {
+            return true;
+        }
+    }
+    return isMovieCodecName(m_codec);
+}
+
+void SliceController::appendEncodingArguments(QStringList &arguments, const OutputEncoding &encoding) const
+{
+    // Only arguments the node accepts inside an "-out-encoding" scope may be added here.
+    arguments << QStringLiteral("-codec") << encoding.codec;
+    if (hasBitrateCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-pixrate") << QString::number(encoding.pixrate);
+    }
+    if (hasQualityCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-constantquality") << QString::number(encoding.constantQuality);
+    }
+    if (hasPresetCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-preset") << encoding.preset;
+    }
+    if (isCrfCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-libx-tune") << encoding.libxTune;
+    }
+    if (isNvencCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-nvenc-tune") << encoding.nvencTune;
+        if (encoding.nvencHardwareFrames) {
+            arguments << QStringLiteral("-nvenc-hardware-frames");
+        }
+    }
+    if (supportsEncodingBitDepthCodecName(encoding.codec)) {
+        arguments << QStringLiteral("-encoding-bit-depth") << QString::number(encoding.encodingBitDepth);
+    }
+    if (!encoding.parameterFile.isEmpty()) {
+        arguments << QStringLiteral("-parameterFile") << cleanNativePath(encoding.parameterFile);
+    }
+    if (encoding.useOnlyIframes) {
+        arguments << QStringLiteral("-use-only-iframes");
+    }
+    else {
+        // Calculate GOP size in frames based on seconds and frame rate
+        const int gopSizeFrames = std::max(1, static_cast<int>(std::round(encoding.gopSizeSeconds * m_frameRateDen / (double)m_frameRateNum)));
+        arguments << QStringLiteral("-gop-size") << QString::number(gopSizeFrames);
+    }
 }
 
 bool SliceController::preferMatroska() const { return m_preferMatroska; }
@@ -2499,9 +2743,6 @@ QJsonObject SliceController::buildCopyManifest() const
 {
     // Describes every enabled output so that C-Opy can copy each node's files to its machines.
     const QDir outputRoot(absolutePathFromWorkingDirectory(m_outputDirectory));
-    const QString filePattern = isMovieCodecName(m_codec)
-        ? QString(m_outputName + outputSuffix())
-        : QString(m_outputName + QStringLiteral("_*") + outputSuffix());
 
     QJsonArray outputs;
     for (int i = 0; i < m_outputCount; ++i) {
@@ -2509,6 +2750,10 @@ QJsonObject SliceController::buildCopyManifest() const
             continue;
         }
         const QString identifier = outputIdentifier(i);
+        const OutputEncoding encoding = encodingForOutput(identifier);
+        const QString filePattern = isMovieCodecName(encoding.codec)
+            ? QString(m_outputName + encoding.containerSuffix)
+            : QString(m_outputName + QStringLiteral("_*") + encoding.containerSuffix);
         outputs.append(QJsonObject {
             { QStringLiteral("identifier"), identifier },
             { QStringLiteral("sourceDirectory"), cleanNativePath(outputRoot.filePath(identifier)) },
@@ -2656,51 +2901,31 @@ QStringList SliceController::buildArguments(bool verifyOnly) const
             continue;
         }
         const QString identifier = outputIdentifier(i);
-        const QString outputFile = outputRoot.filePath(identifier + QLatin1Char('/') + m_outputName + outputSuffix());
+        const QString outputFile = outputRoot.filePath(identifier + QLatin1Char('/') + m_outputName + encodingForOutput(identifier).containerSuffix);
         arguments << QStringLiteral("-out") << identifier << cleanNativePath(outputFile);
     }
 
     if (!m_runWithoutEncoding) {
-        arguments << QStringLiteral("-codec") << m_codec;
-        if (hasBitrateCodecName(m_codec)) {
-            arguments << QStringLiteral("-pixrate") << QString::number(m_pixrate);
+        if (anyEnabledMovieOutput()) {
+            arguments << QStringLiteral("-framerate") << QString::number(m_frameRateNum) << QString::number(m_frameRateDen);
+            arguments << QStringLiteral("-input-framerate-num") << QString::number(m_inputFrameRateNum) << QString::number(m_inputFrameRateDen);
         }
-        if (hasQualityCodecName(m_codec)) {
-            arguments << QStringLiteral("-constantquality") << QString::number(constantQuality());
-        }
-    if (isMovieCodecName(m_codec)) {
-        arguments << QStringLiteral("-framerate") << QString::number(m_frameRateNum) << QString::number(m_frameRateDen);
-        arguments << QStringLiteral("-input-framerate-num") << QString::number(m_inputFrameRateNum) << QString::number(m_inputFrameRateDen);
-    }
-        if (hasPresetCodecName(m_codec)) {
-            arguments << QStringLiteral("-preset") << preset();
-        }
-        if (isCrfCodecName(m_codec)) {
-            arguments << QStringLiteral("-libx-tune") << m_libxTune;
-        }
-        if (isNvencCodecName(m_codec)) {
-            arguments << QStringLiteral("-nvenc-tune") << m_nvencTune;
-            if (m_nvencHardwareFrames) {
-                arguments << QStringLiteral("-nvenc-hardware-frames");
+        appendEncodingArguments(arguments, uiEncoding());
+
+        // Outputs assigned an encoding by the encoding config get their own complete set of
+        // encoding arguments, scoped by "-out-encoding <identifier>".
+        for (int i = 0; i < m_outputCount; ++i) {
+            if (!outputEnabled(i)) {
+                continue;
             }
+            const QString identifier = outputIdentifier(i);
+            const OutputEncoding encoding = encodingForOutput(identifier);
+            if (encoding.profileName.isEmpty()) {
+                continue;
+            }
+            arguments << QStringLiteral("-out-encoding") << identifier;
+            appendEncodingArguments(arguments, encoding);
         }
-        if (supportsEncodingBitDepthCodecName(m_codec)) {
-            arguments << QStringLiteral("-encoding-bit-depth") << QString::number(m_encodingBitDepth);
-        }
-    }
-
-    if (!m_runWithoutEncoding && !m_parameterFile.isEmpty()) {
-        const QString parameterFile = configuredSlicePath(m_parameterFile, QStringLiteral("parameters"));
-        arguments << QStringLiteral("-parameterFile") << cleanNativePath(parameterFile);
-    }
-
-    if (m_useOnlyIframes) {
-        arguments << QStringLiteral("-use-only-iframes");
-    }
-    else {
-        // Calculate GOP size in frames based on seconds and frame rate
-        const int gopSizeFrames = std::max(1, static_cast<int>(std::round(m_gopSizeSeconds * m_frameRateDen / (double)m_frameRateNum)));
-        arguments << QStringLiteral("-gop-size") << QString::number(gopSizeFrames);
     }
     if (verifyOnly) {
         arguments << QStringLiteral("-verify-only");
@@ -3097,6 +3322,7 @@ void SliceController::applyApplicationSettings()
     setCq(SliceSettings::cQ());
     setQscale(SliceSettings::qScale());
     setParameterFile(SliceSettings::paramFile().isEmpty() ? QString() : configuredSlicePath(SliceSettings::paramFile(), QStringLiteral("parameters")));
+    setEncodingConfig(SliceSettings::encodingConfig().isEmpty() ? QString() : configuredSlicePath(SliceSettings::encodingConfig(), QStringLiteral("encodings")));
     setPreferNtscOutputFrameRates(SliceSettings::preferNtscOutputFrameRates());
     setPreferMatroska(SliceSettings::preferMatroska());
     setUseOnlyIframes(SliceSettings::useOnlyIframes());
@@ -3205,6 +3431,10 @@ void SliceController::applyPresetValues(const QVariantMap &values)
     if (values.contains(QStringLiteral("CQ"))) setCq(mapInt(values, QStringLiteral("CQ"), m_cq));
     if (values.contains(QStringLiteral("QScale"))) setQscale(mapInt(values, QStringLiteral("QScale"), m_qscale));
     if (values.contains(QStringLiteral("ParamFile"))) setParameterFile(values.value(QStringLiteral("ParamFile")).toString());
+    if (values.contains(QStringLiteral("EncodingConfig"))) {
+        const QString encodingConfig = values.value(QStringLiteral("EncodingConfig")).toString();
+        setEncodingConfig(encodingConfig.trimmed().isEmpty() ? QString() : configuredSlicePath(encodingConfig, QStringLiteral("encodings")));
+    }
     if (values.contains(QStringLiteral("PreferNtscOutputFrameRates"))) setPreferNtscOutputFrameRates(mapBool(values, QStringLiteral("PreferNtscOutputFrameRates"), m_preferNtscOutputFrameRates));
     if (values.contains(QStringLiteral("PreferMatroska"))) setPreferMatroska(mapBool(values, QStringLiteral("PreferMatroska"), m_preferMatroska));
     if (values.contains(QStringLiteral("UseOnlyIframes"))) setUseOnlyIframes(mapBool(values, QStringLiteral("UseOnlyIframes"), m_useOnlyIframes));
@@ -3254,6 +3484,7 @@ void SliceController::saveApplicationSettings()
     SliceSettings::setCQ(m_cq);
     SliceSettings::setQScale(m_qscale);
     SliceSettings::setParamFile(m_parameterFile);
+    SliceSettings::setEncodingConfig(m_encodingConfig);
     SliceSettings::setUseOnlyIframes(m_useOnlyIframes);
     // Convert seconds to frames based on current frame rate for storage
     SliceSettings::setGopSizeSeconds(m_gopSizeSeconds);
@@ -4263,6 +4494,7 @@ void SliceController::notifyAllSettingsChanged()
     Q_EMIT useOnlyIframesChanged();
     Q_EMIT gopSizeSecondsChanged();
     Q_EMIT parameterFileChanged();
+    Q_EMIT encodingConfigChanged();
     Q_EMIT outputContainerSuffixChanged();
     Q_EMIT outputContainerSuffixesChanged();
     Q_EMIT leftInputDialogLocationChanged();
@@ -4723,6 +4955,7 @@ SliceController::JobInfo SliceController::captureCurrentJobSettings() const
     info.inputFrameRateNum = m_inputFrameRateNum;
     info.inputFrameRateDen = m_inputFrameRateDen;
     info.parameterFile = m_parameterFile;
+    info.encodingConfig = m_encodingConfig;
     info.useOnlyIframes = m_useOnlyIframes;
     info.gopSizeSeconds = m_gopSizeSeconds;
     info.preferNtscOutputFrameRates = m_preferNtscOutputFrameRates;
@@ -4821,6 +5054,7 @@ void SliceController::applyJobSettings(const JobInfo &info)
     setInputFrameRateNum(info.inputFrameRateNum);
     setInputFrameRateDen(info.inputFrameRateDen);
     setParameterFile(info.parameterFile);
+    setEncodingConfig(info.encodingConfig);
     setUseOnlyIframes(info.useOnlyIframes);
     setGopSizeSeconds(info.gopSizeSeconds);
     setPreferNtscOutputFrameRates(info.preferNtscOutputFrameRates);
@@ -4875,6 +5109,7 @@ QJsonObject SliceController::jobInfoToJson(const JobInfo &info)
         { QStringLiteral("frameRateNum"), info.frameRateNum }, { QStringLiteral("frameRateDen"), info.frameRateDen },
         { QStringLiteral("inputFrameRateNum"), info.inputFrameRateNum }, { QStringLiteral("inputFrameRateDen"), info.inputFrameRateDen },
         { QStringLiteral("parameterFile"), info.parameterFile },
+        { QStringLiteral("encodingConfig"), info.encodingConfig },
         { QStringLiteral("useOnlyIframes"), info.useOnlyIframes }, { QStringLiteral("gopSizeSeconds"), info.gopSizeSeconds },
         { QStringLiteral("preferNtscOutputFrameRates"), info.preferNtscOutputFrameRates },
         { QStringLiteral("preferMatroska"), info.preferMatroska },
@@ -5013,6 +5248,7 @@ bool SliceController::jobInfoFromJson(const QJsonObject &json, JobInfo *info, QS
     
     // Parameter file
     result.parameterFile = settings.value(QStringLiteral("parameterFile")).toString();
+    result.encodingConfig = settings.value(QStringLiteral("encodingConfig")).toString();
     
     if (result.jobName.isEmpty()) result.jobName = result.outputName.isEmpty() ? result.jobId : result.outputName;
     *info = result; return true;

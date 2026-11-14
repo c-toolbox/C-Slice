@@ -5,8 +5,8 @@
 
 set(TARGET_NAME C-Slice)
 set(CSLICE_VERSION_MAJOR 1)
-set(CSLICE_VERSION_MINOR 0)
-set(CSLICE_VERSION_PATCH 2)
+set(CSLICE_VERSION_MINOR 1)
+set(CSLICE_VERSION_PATCH 0)
 #set(CSLICE_VERSION_PR_NAME "Beta")
 #set(CSLICE_VERSION_PR_VERS 1)
 
@@ -37,6 +37,8 @@ set(CSLICE_SOURCE_FILES
     slicecontroller.h
     sliceencoder.cpp
     sliceencoder.h
+    sliceencodingconfig.cpp
+    sliceencodingconfig.h
     sliceimageloader.cpp
     sliceimageloader.h
     slicemedialoader.h
@@ -86,6 +88,7 @@ endif()
 
 set(CSLICE_QML_FILES
     qml/AudioMuxerDialog.qml
+    qml/EncodingConfigDialog.qml
     qml/Main.qml
     qml/SettingsDialog.qml
 )

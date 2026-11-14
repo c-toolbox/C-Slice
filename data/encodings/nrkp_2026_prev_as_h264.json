@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "encodings": [
+    {
+      "name": "gui-preview",
+      "codec": "H264",
+      "container": ".mp4",
+      "quality": 23,
+      "preset": "fast",
+      "tune": "fastdecode",
+      "parameterFile": "",
+      "gopSizeSeconds": 1.0,
+      "useOnlyIframes": false
+    }
+  ],
+  "outputs": [
+    { "window": "GUI", "encoding": "gui-preview" }
+  ]
+}

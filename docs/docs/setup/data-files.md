@@ -13,6 +13,7 @@ In a source checkout, the files are stored under `data`:
 data/
   configs/
   parameters/
+  encodings/
   audio-channel-layouts.json
   color-schemes/
   images/
@@ -26,6 +27,7 @@ bin/
   data/
     configs/
     parameters/
+    encodings/
     audio-channel-layouts.json
     color-schemes/
 ```
@@ -37,6 +39,10 @@ bin/
 ## Parameter files
 
 `data/parameters/*.json` contains optional FFmpeg parameter presets. These files can add codec options, pixel formats, or video filters beyond the main UI controls.
+
+## Encoding configs
+
+`data/encodings/*.json` contains optional encoding configs that assign different encodings to different SGCT windows, for example H.264 for the `GUI` window and Hap for `Node1`-`Node6`. See [Encoding outputs](../media/encoding-outputs.md#per-output-encoding).
 
 ## Audio channel layouts
 

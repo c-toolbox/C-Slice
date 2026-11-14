@@ -22,6 +22,8 @@
 #include <QTimer>
 #include <QUuid>
 
+#include "sliceencodingconfig.h"
+
 class SliceEstimateThread;
 class ImageSequenceIndexThread;
 class VideoMetadataThread;
@@ -99,6 +101,8 @@ class SliceController : public QObject {
     Q_PROPERTY(int inputFrameRateNum READ inputFrameRateNum WRITE setInputFrameRateNum NOTIFY inputFrameRateNumChanged)
     Q_PROPERTY(int inputFrameRateDen READ inputFrameRateDen WRITE setInputFrameRateDen NOTIFY inputFrameRateDenChanged)
     Q_PROPERTY(QString parameterFile READ parameterFile WRITE setParameterFile NOTIFY parameterFileChanged)
+    Q_PROPERTY(QString encodingConfig READ encodingConfig WRITE setEncodingConfig NOTIFY encodingConfigChanged)
+    Q_PROPERTY(QString encodingConfigStatus READ encodingConfigStatus NOTIFY outputsChanged)
     Q_PROPERTY(bool useOnlyIframes READ useOnlyIframes WRITE setUseOnlyIframes NOTIFY useOnlyIframesChanged)
     Q_PROPERTY(double gopSizeSeconds READ gopSizeSeconds WRITE setGopSizeSeconds NOTIFY gopSizeSecondsChanged)
     Q_PROPERTY(bool preferNtscOutputFrameRates READ preferNtscOutputFrameRates WRITE setPreferNtscOutputFrameRates NOTIFY preferNtscOutputFrameRatesChanged)
@@ -335,6 +339,17 @@ public:
     QString parameterFile() const;
     void setParameterFile(const QString &parameterFile);
 
+    QString encodingConfig() const;
+    void setEncodingConfig(const QString &encodingConfig);
+    QString encodingConfigStatus() const;
+    Q_INVOKABLE QString encodingConfigDialogFolder() const;
+    // Encoding config editor: the raw JSON document of a config file (the current one when
+    // path is empty), and saving an edited document, which then becomes the active config.
+    Q_INVOKABLE QString encodingConfigPath() const;
+    Q_INVOKABLE QStringList containerSuffixesForCodec(const QString &codec) const;
+    Q_INVOKABLE QVariantMap loadEncodingConfigDocument(const QString &path) const;
+    Q_INVOKABLE QString saveEncodingConfigDocument(const QString &path, const QVariantMap &document);
+
     bool useOnlyIframes() const;
     void setUseOnlyIframes(bool useOnlyIframes);
     double gopSizeSeconds() const;
@@ -483,6 +498,7 @@ Q_SIGNALS:
     void inputFrameRateNumChanged();
     void inputFrameRateDenChanged();
     void parameterFileChanged();
+    void encodingConfigChanged();
     void preferNtscOutputFrameRatesChanged();
     void preferMatroskaChanged();
     void outputContainerSuffixChanged();
@@ -567,6 +583,29 @@ private:
     void notifyCommandChanged();
     void notifyAllSettingsChanged();
     static QString quoteArgument(const QString &argument);
+
+    // Fully resolved encoding for one output: the UI encoding, optionally overridden by
+    // the encoding config entry for that output's SGCT window.
+    struct OutputEncoding {
+        QString profileName;  // empty when the UI encoding is used
+        QString codec;
+        QString containerSuffix;
+        QString preset;
+        QString libxTune;
+        QString nvencTune;
+        bool nvencHardwareFrames = false;
+        int encodingBitDepth = 8;
+        int pixrate = 6;
+        int constantQuality = 23;
+        QString parameterFile;  // resolved path, empty for none
+        bool useOnlyIframes = false;
+        double gopSizeSeconds = 1.0;
+    };
+    OutputEncoding uiEncoding() const;
+    OutputEncoding encodingForOutput(const QString &identifier) const;
+    bool anyEnabledMovieOutput() const;
+    void appendEncodingArguments(QStringList &arguments, const OutputEncoding &encoding) const;
+    void reloadEncodingConfig();
     JobInfo captureCurrentJobSettings() const;
     void applyJobSettings(const JobInfo &info);
     static QJsonObject jobInfoToJson(const JobInfo &info);
@@ -645,6 +684,9 @@ private:
     int m_inputFrameRateNum = 30;
     int m_inputFrameRateDen = 1;
     QString m_parameterFile;
+    QString m_encodingConfig;
+    CSlice::EncodingConfig m_encodingConfigData;
+    QString m_encodingConfigStatus;
     bool m_preferNtscOutputFrameRates = false;
     bool m_preferMatroska = false;
     bool m_slicePaused = false;
@@ -763,6 +805,7 @@ public:
         int inputFrameRateNum = 30;
         int inputFrameRateDen = 1;
         QString parameterFile;
+        QString encodingConfig;
         bool useOnlyIframes = false;
         double gopSizeSeconds = 1.0;
         bool preferNtscOutputFrameRates = false;
