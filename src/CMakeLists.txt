@@ -199,6 +199,11 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/sgct)
 
 # The C-Slice encoder must compile against the same FFmpeg headers that it links to.
 # Put the selected FFmpeg include directory before vcpkg/Craft/SGCT transitive includes.
+# Craft ships its own (older) FFmpeg headers in its include dir, which otherwise
+# shadows the FFmpeg we link and silently breaks the ABI (enum values, struct layout).
+if(NOT CSLICE_FFMPEG_INCLUDE_DIR)
+    set(CSLICE_FFMPEG_INCLUDE_DIR ${FFMPEG_INCLUDE_DIRS})
+endif()
 target_include_directories(${TARGET_NAME} BEFORE PRIVATE ${CSLICE_FFMPEG_INCLUDE_DIR})
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src ${CSLICE_WUFFS_RELEASE_DIR} ${Libmpv_INCLUDE_DIRS})
 target_link_libraries(${TARGET_NAME} PRIVATE ${TARGET_LIBRARIES})
@@ -229,6 +234,21 @@ endif()
 target_compile_definitions(${TARGET_NAME} PUBLIC CSLICE_VERSION_MAJOR=${CSLICE_VERSION_MAJOR})
 target_compile_definitions(${TARGET_NAME} PUBLIC CSLICE_VERSION_MINOR=${CSLICE_VERSION_MINOR})
 target_compile_definitions(${TARGET_NAME} PUBLIC CSLICE_VERSION_PATCH=${CSLICE_VERSION_PATCH})
+
+# Vulkan-based hardware encoders (for example apv_vulkan) are experimental and
+# depend on driver support that is not always working, so they are opt-in.
+option(CSLICE_ENABLE_VULKAN_ENCODERS "Expose Vulkan-based hardware encoders (e.g. apv_vulkan)" OFF)
+if(CSLICE_ENABLE_VULKAN_ENCODERS)
+    target_compile_definitions(${TARGET_NAME} PUBLIC CSLICE_ENABLE_VULKAN_ENCODERS=1)
+endif()
+
+# Non-release FFmpeg builds report an unhelpful git description (for example
+# "N-126377-g55ef4167d") instead of a release number. When this variable is set
+# its value is displayed as-is in the UI instead of the string reported by FFmpeg.
+set(CSLICE_FFMPEG_VERSION_OVERRIDE "" CACHE STRING "Manual FFmpeg version label displayed as-is in the UI instead of the version reported by FFmpeg")
+if(CSLICE_FFMPEG_VERSION_OVERRIDE)
+    target_compile_definitions(${TARGET_NAME} PUBLIC CSLICE_FFMPEG_VERSION_OVERRIDE="${CSLICE_FFMPEG_VERSION_OVERRIDE}")
+endif()
 
 install(TARGETS ${TARGET_NAME} DESTINATION ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
 install(DIRECTORY ../data/presets DESTINATION ${KDE_INSTALL_DATADIR}/${TARGET_NAME}/data FILES_MATCHING PATTERN "*.conf")

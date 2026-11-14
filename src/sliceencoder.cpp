@@ -28,6 +28,14 @@
 #define av_err2str(errnum) av_make_error_string(reinterpret_cast<char*>(_alloca(AV_ERROR_MAX_STRING_SIZE)), AV_ERROR_MAX_STRING_SIZE, errnum)
 #endif
 
+// AV_CODEC_ID_APV is an enum constant rather than a preprocessor macro, so it
+// cannot be probed with #ifdef. APV was introduced in libavcodec 62.
+#if LIBAVCODEC_VERSION_MAJOR >= 62
+#define CSLICE_HAS_APV 1
+#else
+#define CSLICE_HAS_APV 0
+#endif
+
 namespace {
 
 std::string toLower(std::string value)
@@ -105,6 +113,18 @@ std::string nvencTuneName(std::string tune)
     if (tune == "ultra low latency" || tune == "ull") return "ull";
     if (tune == "lossless") return "lossless";
     return tune;
+}
+
+// Maps the shared libx-style preset names onto the speed presets understood by
+// the liboapv software encoder (fastest/fast/medium/slow/placebo).
+std::string apvPresetName(std::string preset)
+{
+    preset = normalizedCodecName(std::move(preset));
+    if (preset == "ultrafast" || preset == "superfast" || preset == "fastest") return "fastest";
+    if (preset == "veryfast" || preset == "faster" || preset == "fast") return "fast";
+    if (preset == "slow" || preset == "slower") return "slow";
+    if (preset == "veryslow" || preset == "placebo") return "placebo";
+    return "medium";
 }
 
 bool codecSupports10Bit(AVCodecID codecId)
@@ -305,8 +325,20 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
         return false;
     }
 
-    if (nvencHardwareFramesRequested() && !setupNvencHardwareFrames()) {
-        std::fprintf(stderr, "Falling back to software-frame NVENC input.\n");
+    if (nvencHardwareFramesRequested()) {
+        if (setupHardwareFrames(AV_HWDEVICE_TYPE_CUDA, AV_PIX_FMT_CUDA, 8, "NVENC")) {
+            m_usingNvencHardwareFrames = true;
+        }
+        else {
+            std::fprintf(stderr, "Falling back to software-frame NVENC input.\n");
+        }
+    }
+    else if (vulkanHardwareFramesRequired()) {
+        // Vulkan encoders only accept Vulkan frames; there is no software-input fallback.
+        if (!setupHardwareFrames(AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN, 0, "Vulkan")) {
+            av_dict_free(&codecOptions);
+            return false;
+        }
     }
 
     ret = avcodec_open2(m_codecContext, codec, &codecOptions);
@@ -317,7 +349,7 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     }
     av_dict_free(&codecOptions);
 
-    const AVPixelFormat conversionPixelFormat = m_usingNvencHardwareFrames && m_encoderHardwareFramesContext
+    const AVPixelFormat conversionPixelFormat = m_usingHardwareFrames && m_encoderHardwareFramesContext
         ? reinterpret_cast<AVHWFramesContext *>(m_encoderHardwareFramesContext->data)->sw_format
         : m_codecContext->pix_fmt;
 
@@ -566,23 +598,23 @@ bool SliceEncoder::encodeFrame(AVFrame *frame)
     AVFrame *frameToEncode = frame;
     AVFrame *hardwareFrame = nullptr;
 
-    if (frame && m_usingNvencHardwareFrames) {
+    if (frame && m_usingHardwareFrames) {
         hardwareFrame = av_frame_alloc();
         if (!hardwareFrame) {
-            std::fprintf(stderr, "Could not allocate CUDA frame for NVENC upload\n");
+            std::fprintf(stderr, "Could not allocate hardware frame for encoder upload\n");
             return false;
         }
 
         int uploadRet = av_hwframe_get_buffer(m_encoderHardwareFramesContext, hardwareFrame, 0);
         if (uploadRet < 0) {
-            std::fprintf(stderr, "Could not allocate CUDA frame buffer for NVENC upload: %s\n", av_err2str(uploadRet));
+            std::fprintf(stderr, "Could not allocate hardware frame buffer for encoder upload: %s\n", av_err2str(uploadRet));
             av_frame_free(&hardwareFrame);
             return false;
         }
 
         uploadRet = av_hwframe_transfer_data(hardwareFrame, frame, 0);
         if (uploadRet < 0) {
-            std::fprintf(stderr, "Could not upload frame to CUDA for NVENC: %s\n", av_err2str(uploadRet));
+            std::fprintf(stderr, "Could not upload frame to hardware for encoder: %s\n", av_err2str(uploadRet));
             av_frame_free(&hardwareFrame);
             return false;
         }
@@ -638,7 +670,7 @@ bool SliceEncoder::allocateBuffers()
         std::fprintf(stderr, "Could not allocate output frame\n");
         return false;
     }
-    const AVPixelFormat outputPixelFormat = m_usingNvencHardwareFrames && m_encoderHardwareFramesContext
+    const AVPixelFormat outputPixelFormat = m_usingHardwareFrames && m_encoderHardwareFramesContext
         ? reinterpret_cast<AVHWFramesContext *>(m_encoderHardwareFramesContext->data)->sw_format
         : m_codecContext->pix_fmt;
     m_outputFrame->format = outputPixelFormat;
@@ -722,7 +754,11 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         m_codecContext->rc_max_available_vbv_use = 0.8f;
     }
     else if (m_codecContext->codec_id != AV_CODEC_ID_H264 && m_codecContext->codec_id != AV_CODEC_ID_HEVC
-             && m_codecContext->codec_id != AV_CODEC_ID_FFV1) {
+             && m_codecContext->codec_id != AV_CODEC_ID_FFV1
+#if CSLICE_HAS_APV
+             && m_codecContext->codec_id != AV_CODEC_ID_APV
+#endif
+             ) {
         m_codecContext->flags |= AV_CODEC_FLAG_QSCALE;
         m_codecContext->global_quality = FF_QP2LAMBDA * m_constantQuality;
     }
@@ -828,6 +864,33 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         setCodecOption(codecOptions, "level", "3");
         setCodecOption(codecOptions, "threads", toString(static_cast<int>(numberOfThreads)));
     }
+#if CSLICE_HAS_APV
+    else if (m_codecContext->codec_id == AV_CODEC_ID_APV) {
+        // APV is an intra-only professional codec. It has no inter prediction,
+        // so every frame is a keyframe regardless of the GOP setting, and it
+        // supports only 10/12-bit 4:2:2, 4:4:4 and gray formats - notably not
+        // the 8-bit 4:2:0 format used as the shared default above.
+        m_codecContext->gop_size = 1;
+        m_codecContext->pix_fmt = m_encodingBitDepth >= 12 ? AV_PIX_FMT_YUV422P12LE : AV_PIX_FMT_YUV422P10LE;
+
+        // apv_vulkan is a hardware encoder taking vulkan frames; it accepts a
+        // wider qp range and has no preset or CPU thread options. The liboapv
+        // software encoder has "preset" and a 0..63 qp range.
+        const bool isVulkanApv = m_hardwareEncoderName == "apv_vulkan";
+        if (isVulkanApv) {
+            if (m_constantQuality >= 0) {
+                setCodecOption(codecOptions, "qp", toString(std::clamp(m_constantQuality, 0, 255)));
+            }
+        }
+        else {
+            setCodecOption(codecOptions, "preset", apvPresetName(m_preset));
+            if (m_constantQuality >= 0) {
+                setCodecOption(codecOptions, "qp", toString(std::clamp(m_constantQuality, 0, 63)));
+            }
+            setCodecOption(codecOptions, "threads", toString(static_cast<int>(numberOfThreads)));
+        }
+    }
+#endif
 
     setupOptionsFromJson(codecOptions);
     return true;
@@ -843,36 +906,46 @@ bool SliceEncoder::nvencHardwareFramesRequested() const
     return std::strcmp(encoderName, "h264_nvenc") == 0 || std::strcmp(encoderName, "hevc_nvenc") == 0;
 }
 
-bool SliceEncoder::setupNvencHardwareFrames()
+bool SliceEncoder::vulkanHardwareFramesRequired() const
 {
-    if (!nvencHardwareFramesRequested()) {
+    if (!m_codecContext || !m_codecContext->codec || !m_codecContext->codec->name) {
         return false;
     }
+    const std::string_view encoderName = m_codecContext->codec->name;
+    return encoderName.size() > 7 && encoderName.substr(encoderName.size() - 7) == "_vulkan";
+}
 
+// Creates a hardware device and frame pool of the given type and attaches it to
+// the encoder. Frames are converted to the encoder's software pixel format on the
+// CPU (sws) and uploaded with av_hwframe_transfer_data in encodeFrame().
+bool SliceEncoder::setupHardwareFrames(AVHWDeviceType deviceType, AVPixelFormat hardwareFormat, int initialPoolSize, const char *label)
+{
     const AVPixelFormat softwareFormat = m_codecContext->pix_fmt;
-    int ret = av_hwdevice_ctx_create(&m_encoderHardwareDeviceContext, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
+    const char *deviceName = av_hwdevice_get_type_name(deviceType);
+    int ret = av_hwdevice_ctx_create(&m_encoderHardwareDeviceContext, deviceType, nullptr, nullptr, 0);
     if (ret < 0) {
-        std::fprintf(stderr, "Could not create CUDA device for NVENC hardware frames: %s\n", av_err2str(ret));
+        std::fprintf(stderr, "Could not create %s device for %s hardware frames: %s\n", deviceName, label, av_err2str(ret));
         return false;
     }
 
     m_encoderHardwareFramesContext = av_hwframe_ctx_alloc(m_encoderHardwareDeviceContext);
     if (!m_encoderHardwareFramesContext) {
-        std::fprintf(stderr, "Could not allocate CUDA frame context for NVENC hardware frames\n");
+        std::fprintf(stderr, "Could not allocate %s frame context for %s hardware frames\n", deviceName, label);
         av_buffer_unref(&m_encoderHardwareDeviceContext);
         return false;
     }
 
     AVHWFramesContext *framesContext = reinterpret_cast<AVHWFramesContext *>(m_encoderHardwareFramesContext->data);
-    framesContext->format = AV_PIX_FMT_CUDA;
+    framesContext->format = hardwareFormat;
     framesContext->sw_format = softwareFormat;
     framesContext->width = m_width;
     framesContext->height = m_height;
-    framesContext->initial_pool_size = 8;
+    framesContext->initial_pool_size = initialPoolSize;
 
     ret = av_hwframe_ctx_init(m_encoderHardwareFramesContext);
     if (ret < 0) {
-        std::fprintf(stderr, "Could not initialize CUDA frame context for NVENC hardware frames: %s\n", av_err2str(ret));
+        std::fprintf(stderr, "Could not initialize %s frame context for %s hardware frames (%s): %s\n",
+            deviceName, label, av_get_pix_fmt_name(softwareFormat), av_err2str(ret));
         av_buffer_unref(&m_encoderHardwareFramesContext);
         av_buffer_unref(&m_encoderHardwareDeviceContext);
         return false;
@@ -880,15 +953,15 @@ bool SliceEncoder::setupNvencHardwareFrames()
 
     m_codecContext->hw_frames_ctx = av_buffer_ref(m_encoderHardwareFramesContext);
     if (!m_codecContext->hw_frames_ctx) {
-        std::fprintf(stderr, "Could not attach CUDA frame context to NVENC encoder\n");
+        std::fprintf(stderr, "Could not attach %s frame context to %s encoder\n", deviceName, label);
         av_buffer_unref(&m_encoderHardwareFramesContext);
         av_buffer_unref(&m_encoderHardwareDeviceContext);
         return false;
     }
 
-    m_codecContext->pix_fmt = AV_PIX_FMT_CUDA;
-    m_usingNvencHardwareFrames = true;
-    std::fprintf(stderr, "NVENC using CUDA hardware frames (%s)\n", av_get_pix_fmt_name(softwareFormat));
+    m_codecContext->pix_fmt = hardwareFormat;
+    m_usingHardwareFrames = true;
+    std::fprintf(stderr, "%s using %s hardware frames (%s)\n", label, deviceName, av_get_pix_fmt_name(softwareFormat));
     return true;
 }
 
@@ -1242,6 +1315,7 @@ void SliceEncoder::cleanup()
     m_ok = false;
     m_filterInitialized = false;
     m_usingNvencHardwareFrames = false;
+    m_usingHardwareFrames = false;
     m_workerPixels.clear();
 }
 
@@ -1258,6 +1332,9 @@ AVCodecID codecIdFromName(std::string codecName)
     if (codecName == "vp9") return AV_CODEC_ID_VP9;
 #ifdef AV_CODEC_ID_HAP
     if (codecName == "hap") return AV_CODEC_ID_HAP;
+#endif
+#if CSLICE_HAS_APV
+    if (codecName == "apv" || codecName == "apv vulkan") return AV_CODEC_ID_APV;
 #endif
     if (codecName == "prores") return AV_CODEC_ID_PRORES;
     if (codecName == "ffv1") return AV_CODEC_ID_FFV1;

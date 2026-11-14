@@ -78,8 +78,9 @@ private:
     bool encodeFrame(AVFrame *frame);
     bool allocateBuffers();
     bool setupCodec(unsigned int maxEncoderThreads, AVDictionary **codecOptions);
-    bool setupNvencHardwareFrames();
+    bool setupHardwareFrames(AVHWDeviceType deviceType, AVPixelFormat hardwareFormat, int initialPoolSize, const char *label);
     bool nvencHardwareFramesRequested() const;
+    bool vulkanHardwareFramesRequired() const;
     bool setupFilters();
     void applyInputFrameRateFilter();
     void setupOptionsFromJson(AVDictionary **codecOptions);
@@ -114,6 +115,9 @@ private:
     std::string m_nvencTune = "hq";
     bool m_nvencHardwareFrames = false;
     bool m_usingNvencHardwareFrames = false;
+    // True whenever frames are uploaded into m_encoderHardwareFramesContext
+    // before encoding (CUDA for NVENC, Vulkan for apv_vulkan).
+    bool m_usingHardwareFrames = false;
     int m_frameCounter = 0;
     int m_width = 0;
     int m_height = 0;

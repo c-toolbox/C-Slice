@@ -266,9 +266,23 @@ QString SliceApplication::ffmpegLibraries() const
     return CSlice::FFmpegProbe::libraryString();
 }
 
+bool SliceApplication::vulkanEncodersEnabled() const
+{
+#ifdef CSLICE_ENABLE_VULKAN_ENCODERS
+    return true;
+#else
+    return false;
+#endif
+}
+
 QString SliceApplication::version() const
 {
     return QString::fromLatin1(CSLICE_VERSION);
+}
+
+bool SliceApplication::hasEncoder(const QString &encoderName) const
+{
+    return CSlice::FFmpegProbe::hasEncoder(encoderName);
 }
 
 QUrl SliceApplication::pathToUrl(const QString &path) const

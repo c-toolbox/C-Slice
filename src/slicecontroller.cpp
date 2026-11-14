@@ -206,6 +206,18 @@ bool isCrfCodecName(const QString &codec)
     return normalized == QStringLiteral("h264") || normalized == QStringLiteral("h265") || normalized == QStringLiteral("hevc");
 }
 
+bool isApvCodecName(const QString &codec)
+{
+    const QString normalized = normalizedCodec(codec);
+    return normalized == QStringLiteral("apv") || normalized == QStringLiteral("apv vulkan");
+}
+
+// Only the liboapv software encoder exposes speed presets; apv_vulkan does not.
+bool isSoftwareApvCodecName(const QString &codec)
+{
+    return normalizedCodec(codec) == QStringLiteral("apv");
+}
+
 bool isMovieCodecName(const QString &codec)
 {
     const QString normalized = normalizedCodec(codec);
@@ -224,7 +236,7 @@ bool hasBitrateCodecName(const QString &codec)
 
 bool hasPresetCodecName(const QString &codec)
 {
-    return isCrfCodecName(codec) || isNvencCodecName(codec);
+    return isCrfCodecName(codec) || isNvencCodecName(codec) || isSoftwareApvCodecName(codec);
 }
 
 bool supportsEncodingBitDepthCodecName(const QString &codec)
@@ -249,6 +261,9 @@ QStringList outputContainerSuffixesForCodec(const QString &codec)
         return { defaultSuffix, QStringLiteral(".mkv") };
     }
     if (normalized == QStringLiteral("hap") || normalized == QStringLiteral("prores")) return { QStringLiteral(".mov") };
+    if (normalized == QStringLiteral("apv") || normalized == QStringLiteral("apv vulkan")) {
+        return { QStringLiteral(".mp4"), QStringLiteral(".mkv") };
+    }
     if (normalized == QStringLiteral("ffv1")) return { QStringLiteral(".mkv") };
     if (normalized == QStringLiteral("png")) return { QStringLiteral(".png") };
     if (normalized == QStringLiteral("jpeg") || normalized == QStringLiteral("jpg")) return { QStringLiteral(".jpg") };

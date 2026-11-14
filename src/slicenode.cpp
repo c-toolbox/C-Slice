@@ -431,12 +431,34 @@ std::string hardwareEncoderName(const std::string &codec)
     if (normalized == "h265 nvenc" || normalized == "hevc nvenc") {
         return "hevc_nvenc";
     }
+    if (normalized == "apv vulkan") {
+#ifdef CSLICE_ENABLE_VULKAN_ENCODERS
+        return "apv_vulkan";
+#else
+        std::cerr << "Vulkan encoders are disabled in this build; rebuild with CSLICE_ENABLE_VULKAN_ENCODERS=ON to use 'APV Vulkan'.\n";
+        return {};
+#endif
+    }
+    if (normalized == "apv") {
+        // The software APV encoder is named differently across FFmpeg builds.
+        for (const char *candidate : { "liboapv", "libopenapv", "apv" }) {
+            if (avcodec_find_encoder_by_name(candidate)) {
+                return candidate;
+            }
+        }
+        return "liboapv";
+    }
     return {};
+}
+
+bool isNvencEncoderName(const std::string &encoderName)
+{
+    return encoderName == "h264_nvenc" || encoderName == "hevc_nvenc";
 }
 
 bool isNvencCodec(const SliceJob &j)
 {
-    return !hardwareEncoderName(j.codec).empty();
+    return isNvencEncoderName(hardwareEncoderName(j.codec));
 }
 
 bool hasValue(const std::vector<std::string> &arguments, size_t index)
@@ -1564,7 +1586,7 @@ void initializeEncoders()
             );
             output.setActive(false);
         }
-        else if (options.hardwareEncoderName == "h264_nvenc" || options.hardwareEncoderName == "hevc_nvenc") {
+        else if (isNvencEncoderName(options.hardwareEncoderName)) {
             if (output.usingNvencHardwareFrames()) {
                 std::cout << std::format("NVENC output '{}' using CUDA hardware-frame pipeline. OpenGL readback is still required in this build.\n", identifier) << std::flush;
             }

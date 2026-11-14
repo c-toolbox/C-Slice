@@ -111,6 +111,23 @@ Kirigami.ApplicationWindow {
         return codec !== "PNG" && codec !== "JPEG" && codec !== "TGA"
     }
 
+    // APV entries are only offered when the FFmpeg build actually provides the
+    // matching encoder. The software encoder is named differently across builds.
+    function codecModel() {
+        const codecs = [ "MPEG-1", "MPEG-2", "MPEG-4", "H264", "H265", "H264 NVENC", "H265 NVENC", "VP8", "VP9", "Hap", "ProRes", "FFV1" ]
+        if (app.hasEncoder("liboapv") || app.hasEncoder("libopenapv") || app.hasEncoder("apv")) {
+            codecs.push("APV")
+        }
+        if (app.vulkanEncodersEnabled && app.hasEncoder("apv_vulkan")) {
+            codecs.push("APV Vulkan")
+        }
+        return codecs.concat([ "PNG", "JPEG", "TGA" ])
+    }
+
+    function isApvCodec(codec) {
+        return codec === "APV" || codec === "APV Vulkan"
+    }
+
     function isVideoInput() {
         return controller.inputType === "Video"
     }
@@ -124,7 +141,7 @@ Kirigami.ApplicationWindow {
     }
 
     function hasPreset(codec) {
-        return codec === "H264" || codec === "H265" || codec === "H264 NVENC" || codec === "H265 NVENC"
+        return codec === "H264" || codec === "H265" || codec === "H264 NVENC" || codec === "H265 NVENC" || codec === "APV"
     }
 
     function isNvencCodec(codec) {
@@ -142,6 +159,9 @@ Kirigami.ApplicationWindow {
                 qsTr("High quality (P6)"),
                 qsTr("Best quality (P7)")
             ]
+        }
+        if (codec === "APV") {
+            return [ "fastest", "fast", "medium", "slow", "placebo" ]
         }
         return [ "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow" ]
     }
@@ -181,6 +201,9 @@ Kirigami.ApplicationWindow {
     function qualityLabel(codec) {
         if (isNvencCodec(codec)) {
             return qsTr("CQ")
+        }
+        if (isApvCodec(codec)) {
+            return qsTr("QP")
         }
         return isCrfCodec(codec) ? qsTr("CRF") : qsTr("QScale")
     }
@@ -1923,7 +1946,7 @@ Kirigami.ApplicationWindow {
                             RowLayout {
                                 ComboBox {
                                     id: codecCombo
-                                    model: [ "MPEG-1", "MPEG-2", "MPEG-4", "H264", "H265", "H264 NVENC", "H265 NVENC", "VP8", "VP9", "Hap", "ProRes", "FFV1", "PNG", "JPEG", "TGA" ]
+                                    model: window.codecModel()
                                     currentIndex: model.indexOf(controller.codec)
                                     onCurrentIndexChanged: if (currentIndex < 0 && model.indexOf(controller.codec) >= 0) currentIndex = model.indexOf(controller.codec)
                                     onActivated: {
