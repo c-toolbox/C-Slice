@@ -53,6 +53,9 @@ public:
     void setNvencTune(std::string tune);
     void setNvencHardwareFrames(bool enabled);
     void setEncodingBitDepth(int bitDepth);
+    // ProRes profile (proxy/lt/standard/hq/4444/4444xq), APV chroma format (422/444) or
+    // HAP format (hap/hap_alpha/hap_q). Empty selects the codec's default.
+    void setCodecProfile(std::string profile);
     void setParameterFile(std::filesystem::path filePath);
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
@@ -113,6 +116,7 @@ private:
     std::string m_preset = "fast";
     std::string m_libxTune = "fastdecode";
     std::string m_nvencTune = "hq";
+    std::string m_codecProfile;
     bool m_nvencHardwareFrames = false;
     bool m_usingNvencHardwareFrames = false;
     // True whenever frames are uploaded into m_encoderHardwareFramesContext

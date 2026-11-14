@@ -79,6 +79,7 @@ struct EncodingSettings {
     std::string nvencTune = "High quality";
     bool nvencHardwareFrames = false;
     int encodingBitDepth = 8;
+    std::string codecProfile;
     std::string parameterFile;
     bool useOnlyIframes = false;
     int gopSize = 1;
@@ -706,7 +707,7 @@ bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i,
         settings.pixrate = std::max(1, toInt(arguments[++i], settings.pixrate));
     }
     else if (arg == "-constantquality" && hasValue(arguments, i)) {
-        settings.constantQuality = std::clamp(toInt(arguments[++i], settings.constantQuality), 0, 51);
+        settings.constantQuality = std::clamp(toInt(arguments[++i], settings.constantQuality), 0, 255);
     }
     else if (arg == "-preset" && hasValue(arguments, i)) {
         settings.preset = arguments[++i];
@@ -727,7 +728,11 @@ bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i,
         settings.gopSize = std::clamp(toInt(arguments[++i], settings.gopSize), 1, 60);
     }
     else if (arg == "-encoding-bit-depth" && hasValue(arguments, i)) {
-        settings.encodingBitDepth = toInt(arguments[++i], settings.encodingBitDepth) >= 10 ? 10 : 8;
+        const int bitDepth = toInt(arguments[++i], settings.encodingBitDepth);
+        settings.encodingBitDepth = bitDepth >= 12 ? 12 : (bitDepth >= 10 ? 10 : 8);
+    }
+    else if (arg == "-codec-profile" && hasValue(arguments, i)) {
+        settings.codecProfile = arguments[++i];
     }
     else if (arg == "-parameterFile" && hasValue(arguments, i)) {
         settings.parameterFile = arguments[++i];
@@ -1652,6 +1657,7 @@ void initializeEncoders()
         options.nvencTune = encoding.nvencTune;
         options.nvencHardwareFrames = encoding.nvencHardwareFrames;
         options.encodingBitDepth = encoding.encodingBitDepth;
+        options.codecProfile = encoding.codecProfile;
         options.parameterFile = encoding.parameterFile;
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;

@@ -127,6 +127,34 @@ std::string apvPresetName(std::string preset)
     return "medium";
 }
 
+// Valid quality range (CRF, CQ, QScale or QP) of the opened encoder. Matches
+// CSlice::qualityRangeForCodec, which the UI and encoding configs use.
+std::pair<int, int> qualityRangeForEncoder(AVCodecID codecId, const std::string &encoderName)
+{
+    if (encoderName == "apv_vulkan") return { 0, 255 };
+#if CSLICE_HAS_APV
+    if (codecId == AV_CODEC_ID_APV) return { 0, 63 };
+#endif
+    // prores_ks: 0 sizes frames from the profile, 1..64 is a fixed quantiser.
+    if (codecId == AV_CODEC_ID_PRORES) return { 0, 64 };
+    if (codecId == AV_CODEC_ID_VP8 || codecId == AV_CODEC_ID_VP9) return { 0, 63 };
+    if (codecId == AV_CODEC_ID_MPEG1VIDEO || codecId == AV_CODEC_ID_MPEG2VIDEO || codecId == AV_CODEC_ID_MPEG4
+        || codecId == AV_CODEC_ID_MJPEG) {
+        return { 1, 31 };
+    }
+    return { 0, 51 };
+}
+
+// prores_ks profile name, defaulting to HQ.
+std::string proresProfileName(std::string profile)
+{
+    profile = toLower(std::move(profile));
+    if (profile == "proxy" || profile == "lt" || profile == "standard" || profile == "hq" || profile == "4444" || profile == "4444xq") {
+        return profile;
+    }
+    return "hq";
+}
+
 bool codecSupports10Bit(AVCodecID codecId)
 {
     return codecId == AV_CODEC_ID_H264 || codecId == AV_CODEC_ID_HEVC || codecId == AV_CODEC_ID_PRORES || codecId == AV_CODEC_ID_FFV1;
@@ -190,7 +218,8 @@ void SliceEncoder::setGopSize(int gopSize)
 
 void SliceEncoder::setConstantQuality(int constantQuality)
 {
-    if (constantQuality >= 0 && constantQuality <= 51) {
+    // The range depends on the codec; it is clamped in setupCodec once the encoder is known.
+    if (constantQuality >= 0) {
         m_constantQuality = constantQuality;
     }
 }
@@ -217,7 +246,13 @@ void SliceEncoder::setNvencHardwareFrames(bool enabled)
 
 void SliceEncoder::setEncodingBitDepth(int bitDepth)
 {
-    m_encodingBitDepth = bitDepth >= 10 ? 10 : 8;
+    // 12-bit is used by APV only; the other codecs treat it as 10-bit.
+    m_encodingBitDepth = bitDepth >= 12 ? 12 : (bitDepth >= 10 ? 10 : 8);
+}
+
+void SliceEncoder::setCodecProfile(std::string profile)
+{
+    m_codecProfile = std::move(profile);
 }
 
 void SliceEncoder::setParameterFile(std::filesystem::path filePath)
@@ -741,6 +776,16 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
     }
     m_codecContext->trellis = 1;
 
+    if (m_constantQuality >= 0) {
+        const auto [minQuality, maxQuality] = qualityRangeForEncoder(m_codecContext->codec_id, encoderName);
+        const int clamped = std::clamp(m_constantQuality, minQuality, maxQuality);
+        if (clamped != m_constantQuality) {
+            std::fprintf(stderr, "Warning: quality %d is outside %d..%d for %s; using %d\n",
+                m_constantQuality, minQuality, maxQuality, encoderName, clamped);
+            m_constantQuality = clamped;
+        }
+    }
+
     if (m_formatContext->oformat->flags & AVFMT_GLOBALHEADER) {
         m_codecContext->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
@@ -838,12 +883,18 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         setCodecOption(codecOptions, "cpu-used", "0");
     }
     else if (m_codecContext->codec_id == AV_CODEC_ID_PRORES) {
-        m_codecContext->profile = 3;
-        m_codecContext->pix_fmt = AV_PIX_FMT_YUV444P10;
+        // prores_ks reads its private "profile" option, not AVCodecContext::profile. The
+        // 4444 profiles take 4:4:4 input, the others 4:2:2; ProRes is always 10-bit here.
+        const std::string profile = proresProfileName(m_codecProfile);
+        setCodecOption(codecOptions, "profile", profile);
+        m_codecContext->pix_fmt = profile.starts_with("4444") ? AV_PIX_FMT_YUV444P10 : AV_PIX_FMT_YUV422P10;
+        std::fprintf(stderr, "ProRes profile: %s\n", profile.c_str());
     }
 #ifdef AV_CODEC_ID_HAP
     else if (m_codecContext->codec_id == AV_CODEC_ID_HAP) {
         m_codecContext->pix_fmt = AV_PIX_FMT_RGBA;
+        const std::string format = toLower(m_codecProfile);
+        setCodecOption(codecOptions, "format", format == "hap_alpha" || format == "hap_q" ? format : "hap");
     }
 #endif
     else if (m_codecContext->codec_id == AV_CODEC_ID_PNG) {
@@ -870,8 +921,14 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         // so every frame is a keyframe regardless of the GOP setting, and it
         // supports only 10/12-bit 4:2:2, 4:4:4 and gray formats - notably not
         // the 8-bit 4:2:0 format used as the shared default above.
+        // The chroma format ("422" or "444") and the bit depth together select the APV
+        // profile (422-10, 422-12, 444-10, 444-12).
         m_codecContext->gop_size = 1;
-        m_codecContext->pix_fmt = m_encodingBitDepth >= 12 ? AV_PIX_FMT_YUV422P12LE : AV_PIX_FMT_YUV422P10LE;
+        const bool chroma444 = toLower(m_codecProfile) == "444";
+        const bool bits12 = m_encodingBitDepth >= 12;
+        m_codecContext->pix_fmt = chroma444 ? (bits12 ? AV_PIX_FMT_YUV444P12LE : AV_PIX_FMT_YUV444P10LE)
+                                            : (bits12 ? AV_PIX_FMT_YUV422P12LE : AV_PIX_FMT_YUV422P10LE);
+        std::fprintf(stderr, "APV profile: %s-%d\n", chroma444 ? "444" : "422", bits12 ? 12 : 10);
 
         // apv_vulkan is a hardware encoder taking vulkan frames; it accepts a
         // wider qp range and has no preset or CPU thread options. The liboapv

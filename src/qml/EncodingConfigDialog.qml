@@ -217,19 +217,45 @@ Dialog {
         if (encoding.container !== undefined && controller.containerSuffixesForCodec(codec).indexOf(encoding.container) < 0) {
             delete encoding.container
         }
+        if (encoding.profile !== undefined && helpers.profileModel(codec).indexOf(encoding.profile) < 0) {
+            delete encoding.profile
+        }
+        if (encoding.bitDepth !== undefined) {
+            if (!helpers.supportsEncodingBitDepth(codec)) {
+                delete encoding.bitDepth
+            }
+            else if (controller.bitDepthsForCodec(codec).indexOf(encoding.bitDepth) < 0) {
+                encoding.bitDepth = helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, encoding.bitDepth))
+            }
+        }
+        if (!helpers.hasGop(codec)) {
+            delete encoding.gopSizeSeconds
+            delete encoding.useOnlyIframes
+        }
+        if (encoding.quality !== undefined && helpers.hasQuality(codec)) {
+            const range = helpers.qualityRange(codec)
+            encoding.quality = Math.min(range.max, Math.max(range.min, encoding.quality))
+        }
     }
 
     // The value a field gets when it is switched on: the current UI value for that codec.
     function uiDefault(key) {
-        const codec = currentCodec()
+        return uiDefaultFor(currentCodec(), key)
+    }
+
+    function uiDefaultFor(codec, key) {
         switch (key) {
         case "codec": return controller.codec
         case "container": return controller.containerSuffixesForCodec(codec)[0]
-        case "quality": return helpers.qualityValue(codec)
+        case "quality": {
+            const range = helpers.qualityRange(codec)
+            return Math.min(range.max, Math.max(range.min, helpers.qualityValue(codec)))
+        }
+        case "profile": return helpers.profileModel(codec)[0]
         case "pixrate": return controller.pixrate
         case "preset": return helpers.isNvencCodec(codec) ? controller.nvencPreset : controller.softwarePreset
         case "tune": return helpers.tuneValue(codec)
-        case "bitDepth": return controller.encodingBitDepth
+        case "bitDepth": return helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
         case "nvencHardwareFrames": return controller.nvencHardwareFrames
         case "useOnlyIframes": return controller.useOnlyIframes
         case "gopSizeSeconds": return controller.gopSizeSeconds
@@ -253,13 +279,14 @@ Dialog {
         const codec = controller.codec
         const encoding = { "name": uniqueName(codec.toLowerCase().replace(/ /g, "-")), "codec": codec }
         encoding.container = controller.outputContainerSuffix
-        if (helpers.hasQuality(codec)) encoding.quality = helpers.qualityValue(codec)
+        if (helpers.hasQuality(codec)) encoding.quality = uiDefaultFor(codec, "quality")
         if (helpers.hasBitrate(codec)) encoding.pixrate = controller.pixrate
         if (helpers.hasPreset(codec)) encoding.preset = controller.preset
         if (helpers.isTuneCodec(codec)) encoding.tune = helpers.tuneValue(codec)
-        if (helpers.supportsEncodingBitDepth(codec)) encoding.bitDepth = controller.encodingBitDepth
+        if (helpers.profileModel(codec).length > 0) encoding.profile = helpers.profileModel(codec)[0]
+        if (helpers.supportsEncodingBitDepth(codec)) encoding.bitDepth = helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
         if (helpers.isNvencCodec(codec)) encoding.nvencHardwareFrames = controller.nvencHardwareFrames
-        if (helpers.isMovieCodec(codec)) {
+        if (helpers.hasGop(codec)) {
             encoding.gopSizeSeconds = controller.gopSizeSeconds
             encoding.useOnlyIframes = controller.useOnlyIframes
         }
@@ -379,18 +406,19 @@ Dialog {
         nameField.text = encoding ? encoding.name : ""
         const codec = currentCodec()
 
-        for (const check of [ codecSet, containerSet, qualitySet, pixrateSet, presetSet, tuneSet, bitDepthSet,
+        for (const check of [ codecSet, containerSet, qualitySet, pixrateSet, presetSet, tuneSet, profileSet, bitDepthSet,
                               nvencHardwareFramesSet, gopSet, iframesSet, parameterFileSet ]) {
             check.checked = hasField(check.key)
         }
 
         codecCombo.currentIndex = codecCombo.model.indexOf(codec)
         containerCombo.currentIndex = containerCombo.model.indexOf(fieldValue("container", uiDefault("container")))
-        qualitySpin.value = fieldValue("quality", helpers.qualityValue(codec))
+        qualitySpin.value = fieldValue("quality", uiDefault("quality"))
         pixrateSpin.value = fieldValue("pixrate", controller.pixrate)
         presetCombo.currentIndex = presetCombo.model.indexOf(fieldValue("preset", uiDefault("preset")))
         tuneCombo.currentIndex = tuneCombo.model.indexOf(fieldValue("tune", uiDefault("tune")))
-        bitDepthCombo.currentIndex = fieldValue("bitDepth", controller.encodingBitDepth) >= 10 ? 1 : 0
+        profileCombo.currentIndex = Math.max(0, profileCombo.model.indexOf(fieldValue("profile", uiDefault("profile"))))
+        bitDepthCombo.currentIndex = helpers.bitDepthIndex(codec, fieldValue("bitDepth", controller.encodingBitDepth))
         nvencHardwareFramesCheck.checked = fieldValue("nvencHardwareFrames", controller.nvencHardwareFrames)
         gopSpin.value = Math.round(fieldValue("gopSizeSeconds", controller.gopSizeSeconds) * 10)
         iframesCheck.checked = fieldValue("useOnlyIframes", controller.useOnlyIframes)
@@ -545,8 +573,8 @@ Dialog {
                             id: qualitySpin
                             visible: dialog.helpers ? dialog.helpers.hasQuality(dialog.currentCodec()) : false
                             enabled: qualitySet.checked
-                            from: 0
-                            to: 51
+                            from: dialog.helpers ? dialog.helpers.qualityRange(dialog.currentCodec()).min : 0
+                            to: dialog.helpers ? dialog.helpers.qualityRange(dialog.currentCodec()).max : 51
                             editable: true
                             onValueModified: dialog.setField("quality", value)
                         }
@@ -585,14 +613,28 @@ Dialog {
                             onActivated: dialog.setField("tune", currentText)
                         }
 
+                        Label { text: dialog.helpers ? dialog.helpers.profileLabel(dialog.currentCodec()) : ""; visible: profileCombo.visible }
+                        FieldCheck { id: profileSet; key: "profile"; visible: profileCombo.visible }
+                        ComboBox {
+                            id: profileCombo
+                            Layout.fillWidth: true
+                            visible: model.length > 0
+                            enabled: profileSet.checked
+                            model: dialog.helpers ? dialog.helpers.profileModel(dialog.currentCodec()) : []
+                            onActivated: dialog.setField("profile", currentText)
+                            ToolTip.text: qsTr("When unchecked, the codec default is used: ProRes hq, APV 4:2:2, HAP hap.")
+                            ToolTip.visible: hovered
+                            ToolTip.delay: Kirigami.Units.toolTipDelay
+                        }
+
                         Label { text: qsTr("Bit depth"); visible: bitDepthCombo.visible }
                         FieldCheck { id: bitDepthSet; key: "bitDepth"; visible: bitDepthCombo.visible }
                         ComboBox {
                             id: bitDepthCombo
                             visible: dialog.helpers ? dialog.helpers.supportsEncodingBitDepth(dialog.currentCodec()) : false
                             enabled: bitDepthSet.checked
-                            model: [ qsTr("8-bit"), qsTr("10-bit") ]
-                            onActivated: dialog.setField("bitDepth", currentIndex === 1 ? 10 : 8)
+                            model: dialog.helpers ? dialog.helpers.bitDepthModel(dialog.currentCodec()) : []
+                            onActivated: dialog.setField("bitDepth", dialog.helpers.bitDepthAt(dialog.currentCodec(), currentIndex))
                         }
 
                         Label { text: qsTr("NVENC input"); visible: nvencHardwareFramesCheck.visible }
@@ -609,7 +651,7 @@ Dialog {
                         FieldCheck { id: gopSet; key: "gopSizeSeconds"; visible: gopSpin.visible }
                         SpinBox {
                             id: gopSpin
-                            visible: dialog.helpers ? dialog.helpers.isMovieCodec(dialog.currentCodec()) : false
+                            visible: dialog.helpers ? dialog.helpers.hasGop(dialog.currentCodec()) : false
                             enabled: gopSet.checked
                             from: 1
                             to: 600
@@ -653,7 +695,7 @@ Dialog {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
                             opacity: 0.65
-                            text: qsTr("Unchecked settings use the values from the Encoding section. Changing the codec removes a preset, tune or container that the new codec does not support.")
+                            text: qsTr("Unchecked settings use the values from the Encoding section. Only the settings the codec uses are shown. Changing the codec removes a preset, tune, profile or container that the new codec does not support, and moves quality and bit depth into its range.")
                         }
                     }
                 }

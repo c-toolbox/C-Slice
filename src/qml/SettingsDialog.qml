@@ -65,7 +65,7 @@ Dialog {
         var nvencTuneIndex = nvencTuneCombo.model.indexOf(SliceSettings.nvencTune)
         nvencTuneCombo.currentIndex = nvencTuneIndex >= 0 ? nvencTuneIndex : 0
         nvencHardwareFramesCheck.checked = SliceSettings.nvencHardwareFrames
-        bitDepthCombo.currentIndex = SliceSettings.encodingBitDepth >= 10 ? 1 : 0
+        bitDepthCombo.currentIndex = bitDepthIndex(SliceSettings.encodingBitDepth)
         paramFileField.text = SliceSettings.paramFile
         encodingConfigField.text = SliceSettings.encodingConfig
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.preferNtscOutputFrameRates
@@ -110,7 +110,7 @@ Dialog {
         SliceSettings.libxTune = libxTuneCombo.currentText
         SliceSettings.nvencTune = nvencTuneCombo.currentText
         SliceSettings.nvencHardwareFrames = nvencHardwareFramesCheck.checked
-        SliceSettings.encodingBitDepth = bitDepthCombo.currentIndex === 1 ? 10 : 8
+        SliceSettings.encodingBitDepth = bitDepthValues[bitDepthCombo.currentIndex]
         SliceSettings.cRF = crfSpin.value
         SliceSettings.cQ = cqSpin.value
         SliceSettings.qScale = qscaleSpin.value
@@ -169,7 +169,7 @@ Dialog {
         var nvencTuneIndex = nvencTuneCombo.model.indexOf(SliceSettings.defaultNvencTuneValue)
         nvencTuneCombo.currentIndex = nvencTuneIndex >= 0 ? nvencTuneIndex : 0
         nvencHardwareFramesCheck.checked = SliceSettings.defaultNvencHardwareFramesValue
-        bitDepthCombo.currentIndex = SliceSettings.defaultEncodingBitDepthValue >= 10 ? 1 : 0
+        bitDepthCombo.currentIndex = bitDepthIndex(SliceSettings.defaultEncodingBitDepthValue)
         paramFileField.text = ""
         encodingConfigField.text = ""
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.defaultPreferNtscOutputFrameRatesValue
@@ -219,7 +219,7 @@ Dialog {
         libxTuneCombo.currentIndex = Math.max(0, libxTuneCombo.model.indexOf(root.controller.libxTune))
         nvencTuneCombo.currentIndex = Math.max(0, nvencTuneCombo.model.indexOf(root.controller.nvencTune))
         nvencHardwareFramesCheck.checked = root.controller.nvencHardwareFrames
-        bitDepthCombo.currentIndex = root.controller.encodingBitDepth >= 10 ? 1 : 0
+        bitDepthCombo.currentIndex = bitDepthIndex(root.controller.encodingBitDepth)
         crfSpin.value = root.controller.crf
         cqSpin.value = root.controller.cq
         qscaleSpin.value = root.controller.qscale
@@ -258,7 +258,14 @@ Dialog {
     }
 
     function supportsEncodingBitDepth(codec) {
-        return codec === "H264" || codec === "H265" || codec === "H264 NVENC" || codec === "H265 NVENC" || codec === "ProRes"
+        return root.controller ? root.controller.bitDepthsForCodec(codec).length > 0 : false
+    }
+
+    // Entries of the bit depth combo. 12-bit is used by APV; other codecs encode it as 10-bit.
+    readonly property var bitDepthValues: [ 8, 10, 12 ]
+
+    function bitDepthIndex(depth) {
+        return depth >= 12 ? 2 : (depth >= 10 ? 1 : 0)
     }
 
     function frameRatePresetIndex(num, den) {
@@ -351,7 +358,7 @@ Dialog {
             "LibxTune": libxTuneCombo.currentText,
             "NvencTune": nvencTuneCombo.currentText,
             "NvencHardwareFrames": nvencHardwareFramesCheck.checked,
-            "EncodingBitDepth": bitDepthCombo.currentIndex === 1 ? 10 : 8,
+            "EncodingBitDepth": bitDepthValues[bitDepthCombo.currentIndex],
             "CRF": crfSpin.value,
             "CQ": cqSpin.value,
             "QScale": qscaleSpin.value,
@@ -403,7 +410,7 @@ Dialog {
         if (values.LibxTune !== undefined) libxTuneCombo.currentIndex = Math.max(0, libxTuneCombo.model.indexOf(values.LibxTune))
         if (values.NvencTune !== undefined) nvencTuneCombo.currentIndex = Math.max(0, nvencTuneCombo.model.indexOf(values.NvencTune))
         if (values.NvencHardwareFrames !== undefined) nvencHardwareFramesCheck.checked = values.NvencHardwareFrames === true || values.NvencHardwareFrames === "true" || values.NvencHardwareFrames === "1"
-        if (values.EncodingBitDepth !== undefined) bitDepthCombo.currentIndex = Number(values.EncodingBitDepth) >= 10 ? 1 : 0
+        if (values.EncodingBitDepth !== undefined) bitDepthCombo.currentIndex = bitDepthIndex(Number(values.EncodingBitDepth))
         if (values.CRF !== undefined) crfSpin.value = Number(values.CRF)
         if (values.CQ !== undefined) cqSpin.value = Number(values.CQ)
         if (values.QScale !== undefined) qscaleSpin.value = Number(values.QScale)
@@ -724,7 +731,7 @@ Dialog {
                     id: bitDepthCombo
                     Kirigami.FormData.label: qsTr("Encoding bit depth:")
                     enabled: supportsEncodingBitDepth(codecCombo.currentText)
-                    model: [ "8-bit", "10-bit" ]
+                    model: [ "8-bit", "10-bit", qsTr("12-bit (APV)") ]
                 }
 
                 SpinBox {
@@ -748,7 +755,9 @@ Dialog {
                     Kirigami.FormData.label: qsTr("QScale:")
                     enabled: isQScaleCodec(codecCombo.currentText)
                     from: 0
-                    to: 51
+                    to: 255
+                    ToolTip.text: qsTr("Shared by MPEG, VP8/VP9, ProRes and APV. Each codec clamps it to its own range (MPEG 1-31, VP8/VP9 0-63, ProRes 0-64, APV 0-63, APV Vulkan 0-255).")
+                    ToolTip.visible: hovered
                 }
 
                 TextField {

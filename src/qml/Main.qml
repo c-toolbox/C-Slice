@@ -191,7 +191,60 @@ Kirigami.ApplicationWindow {
     }
 
     function supportsEncodingBitDepth(codec) {
-        return codec === "H264" || codec === "H265" || codec === "H264 NVENC" || codec === "H265 NVENC" || codec === "ProRes" || codec === "FFV1"
+        return controller.bitDepthsForCodec(codec).length > 0
+    }
+
+    // Bit depths of the codec (8/10, or 10/12 for APV) and the index of a depth in that list;
+    // a depth the codec does not support shows as the nearest supported one.
+    function bitDepthModel(codec) {
+        return controller.bitDepthsForCodec(codec).map(function(depth) { return depth + "-bit" })
+    }
+
+    function bitDepthIndex(codec, depth) {
+        const depths = controller.bitDepthsForCodec(codec)
+        let best = 0
+        for (let i = 0; i < depths.length; ++i) {
+            if (Math.abs(depths[i] - depth) < Math.abs(depths[best] - depth)) {
+                best = i
+            }
+        }
+        return best
+    }
+
+    function bitDepthAt(codec, index) {
+        const depths = controller.bitDepthsForCodec(codec)
+        return index >= 0 && index < depths.length ? depths[index] : controller.encodingBitDepth
+    }
+
+    // Every frame is a keyframe (ProRes, APV, HAP, FFV1), so GOP settings do not apply.
+    function isIntraOnlyCodec(codec) {
+        return controller.isIntraOnlyCodec(codec)
+    }
+
+    function hasGop(codec) {
+        return isMovieCodec(codec) && !isIntraOnlyCodec(codec)
+    }
+
+    function qualityRange(codec) {
+        return controller.qualityRangeForCodec(codec)
+    }
+
+    // Values of the encoding config "profile" field, the default first.
+    function profileModel(codec) {
+        return controller.codecProfilesForCodec(codec)
+    }
+
+    function profileLabel(codec) {
+        if (codec === "ProRes") {
+            return qsTr("ProRes profile")
+        }
+        if (isApvCodec(codec)) {
+            return qsTr("Chroma")
+        }
+        if (codec === "Hap") {
+            return qsTr("HAP format")
+        }
+        return qsTr("Profile")
     }
 
     function hasBitrate(codec) {
@@ -2035,9 +2088,9 @@ Kirigami.ApplicationWindow {
                             FormLabel { text: qsTr("Bit depth"); enabled: supportsEncodingBitDepth(controller.codec) && !controller.runWithoutEncoding }
                             ComboBox {
                                 enabled: supportsEncodingBitDepth(controller.codec) && !controller.runWithoutEncoding
-                                model: [ "8-bit", "10-bit" ]
-                                currentIndex: controller.encodingBitDepth >= 10 ? 1 : 0
-                                onActivated: controller.encodingBitDepth = currentIndex === 1 ? 10 : 8
+                                model: supportsEncodingBitDepth(controller.codec) ? bitDepthModel(controller.codec) : [ "8-bit" ]
+                                currentIndex: supportsEncodingBitDepth(controller.codec) ? bitDepthIndex(controller.codec, controller.encodingBitDepth) : 0
+                                onActivated: controller.encodingBitDepth = bitDepthAt(controller.codec, currentIndex)
                             }
 
                             FormLabel {
@@ -2061,15 +2114,15 @@ Kirigami.ApplicationWindow {
                             SpinBox {
                                 visible: hasQuality(controller.codec) && !controller.runWithoutEncoding
                                 enabled: visible
-                                from: 0
-                                to: 51
+                                from: qualityRange(controller.codec).min
+                                to: qualityRange(controller.codec).max
                                 value: qualityValue(controller.codec)
                                 onValueModified: setQualityValue(controller.codec, value)
                             }
 
-                            FormLabel { text: qsTr("GOP Size"); enabled: isMovieCodec(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("GOP Size"); enabled: hasGop(controller.codec) && !controller.runWithoutEncoding }
                             RowLayout {
-                                enabled: isMovieCodec(controller.codec) && !controller.runWithoutEncoding
+                                enabled: hasGop(controller.codec) && !controller.runWithoutEncoding
 
                                 SpinBox {
                                     id: gopSizeSpin

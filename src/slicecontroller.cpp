@@ -242,8 +242,7 @@ bool hasPresetCodecName(const QString &codec)
 
 bool supportsEncodingBitDepthCodecName(const QString &codec)
 {
-    const QString normalized = normalizedCodec(codec);
-    return isCrfCodecName(codec) || isNvencCodecName(codec) || normalized == QStringLiteral("prores");
+    return !CSlice::bitDepthsForCodec(codec).isEmpty();
 }
 
 QStringList outputContainerSuffixesForCodec(const QString &codec)
@@ -2115,7 +2114,7 @@ void SliceController::setNvencHardwareFrames(bool nvencHardwareFrames)
 int SliceController::encodingBitDepth() const { return m_encodingBitDepth; }
 void SliceController::setEncodingBitDepth(int encodingBitDepth)
 {
-    const int value = encodingBitDepth >= 10 ? 10 : 8;
+    const int value = encodingBitDepth >= 12 ? 12 : (encodingBitDepth >= 10 ? 10 : 8);
     if (m_encodingBitDepth == value) return;
     m_encodingBitDepth = value;
     Q_EMIT encodingBitDepthChanged();
@@ -2176,7 +2175,9 @@ void SliceController::setCq(int cq)
 int SliceController::qscale() const { return m_qscale; }
 void SliceController::setQscale(int qscale)
 {
-    const int value = std::clamp(qscale, 0, 51);
+    // Shared by MPEG, VP8/VP9, ProRes and APV, whose ranges differ (APV Vulkan goes up to
+    // 255). The value is clamped to the codec's range when an encoding is resolved.
+    const int value = std::clamp(qscale, 0, 255);
     if (m_qscale == value) return;
     m_qscale = value;
     Q_EMIT qscaleChanged();
@@ -2320,6 +2321,31 @@ QStringList SliceController::containerSuffixesForCodec(const QString &codec) con
     return outputContainerSuffixesForCodec(codec);
 }
 
+QVariantMap SliceController::qualityRangeForCodec(const QString &codec) const
+{
+    const CSlice::QualityRange range = CSlice::qualityRangeForCodec(codec);
+    return { { QStringLiteral("min"), range.min }, { QStringLiteral("max"), range.max } };
+}
+
+QStringList SliceController::codecProfilesForCodec(const QString &codec) const
+{
+    return CSlice::codecProfilesForCodec(codec);
+}
+
+QVariantList SliceController::bitDepthsForCodec(const QString &codec) const
+{
+    QVariantList result;
+    for (int depth : CSlice::bitDepthsForCodec(codec)) {
+        result << depth;
+    }
+    return result;
+}
+
+bool SliceController::isIntraOnlyCodec(const QString &codec) const
+{
+    return CSlice::isIntraOnlyCodec(codec);
+}
+
 QVariantMap SliceController::loadEncodingConfigDocument(const QString &path) const
 {
     const QString filePath = path.trimmed().isEmpty() ? encodingConfigPath() : path;
@@ -2369,10 +2395,11 @@ SliceController::OutputEncoding SliceController::uiEncoding() const
     encoding.preset = preset();
     encoding.libxTune = m_libxTune;
     encoding.nvencTune = m_nvencTune;
+    encoding.codecProfile = CSlice::resolvedCodecProfile(m_codec, QString());
     encoding.nvencHardwareFrames = m_nvencHardwareFrames;
-    encoding.encodingBitDepth = m_encodingBitDepth;
+    encoding.encodingBitDepth = CSlice::resolvedBitDepth(m_codec, m_encodingBitDepth);
     encoding.pixrate = m_pixrate;
-    encoding.constantQuality = constantQuality();
+    encoding.constantQuality = CSlice::qualityRangeForCodec(m_codec).clamp(constantQuality());
     encoding.parameterFile = m_parameterFile.isEmpty() ? QString() : configuredSlicePath(m_parameterFile, QStringLiteral("parameters"));
     encoding.useOnlyIframes = m_useOnlyIframes;
     encoding.gopSizeSeconds = m_gopSizeSeconds;
@@ -2410,9 +2437,10 @@ SliceController::OutputEncoding SliceController::encodingForOutput(const QString
     if (profile->tune) {
         (nvenc ? encoding.nvencTune : encoding.libxTune) = *profile->tune;
     }
-    encoding.constantQuality = std::clamp(profile->quality.value_or(nvenc ? m_cq : (crf ? m_crf : m_qscale)), 0, 51);
+    encoding.codecProfile = CSlice::resolvedCodecProfile(encoding.codec, profile->profile.value_or(QString()));
+    encoding.constantQuality = CSlice::qualityRangeForCodec(encoding.codec).clamp(profile->quality.value_or(nvenc ? m_cq : (crf ? m_crf : m_qscale)));
     encoding.pixrate = std::max(1, profile->pixrate.value_or(m_pixrate));
-    encoding.encodingBitDepth = profile->bitDepth.value_or(m_encodingBitDepth) >= 10 ? 10 : 8;
+    encoding.encodingBitDepth = CSlice::resolvedBitDepth(encoding.codec, profile->bitDepth.value_or(m_encodingBitDepth));
     encoding.nvencHardwareFrames = profile->nvencHardwareFrames.value_or(m_nvencHardwareFrames);
     encoding.useOnlyIframes = profile->useOnlyIframes.value_or(m_useOnlyIframes);
     encoding.gopSizeSeconds = std::max(0.0, profile->gopSizeSeconds.value_or(m_gopSizeSeconds));
@@ -2460,10 +2488,16 @@ void SliceController::appendEncodingArguments(QStringList &arguments, const Outp
     if (supportsEncodingBitDepthCodecName(encoding.codec)) {
         arguments << QStringLiteral("-encoding-bit-depth") << QString::number(encoding.encodingBitDepth);
     }
+    if (!encoding.codecProfile.isEmpty()) {
+        arguments << QStringLiteral("-codec-profile") << encoding.codecProfile;
+    }
     if (!encoding.parameterFile.isEmpty()) {
         arguments << QStringLiteral("-parameterFile") << cleanNativePath(encoding.parameterFile);
     }
-    if (encoding.useOnlyIframes) {
+    if (CSlice::isIntraOnlyCodec(encoding.codec)) {
+        // Every frame is a keyframe; GOP settings do not apply.
+    }
+    else if (encoding.useOnlyIframes) {
         arguments << QStringLiteral("-use-only-iframes");
     }
     else {

@@ -25,14 +25,46 @@ struct EncodingProfile {
     std::optional<QString> container;      // ".mp4", ".mkv", ...
     std::optional<QString> preset;
     std::optional<QString> tune;           // libx264/libx265 tune or NVENC tune, depending on codec
+    std::optional<QString> profile;        // ProRes profile, APV chroma format or HAP format
     std::optional<QString> parameterFile;  // empty string clears the UI parameter file
-    std::optional<int> quality;            // CRF, CQ or QScale, depending on codec
+    std::optional<int> quality;            // CRF, CQ, QScale or QP, depending on codec (see qualityRangeForCodec)
     std::optional<int> pixrate;
     std::optional<int> bitDepth;
     std::optional<bool> nvencHardwareFrames;
     std::optional<bool> useOnlyIframes;
     std::optional<double> gopSizeSeconds;
 };
+
+// Per-codec rules, keyed by the codec names used in the UI ("H264", "ProRes", "APV", ...).
+
+struct QualityRange {
+    int min = 0;
+    int max = 51;
+    bool contains(int value) const { return value >= min && value <= max; }
+    int clamp(int value) const { return value < min ? min : (value > max ? max : value); }
+};
+
+// Valid range of the "quality" value (CRF, CQ, QScale or QP) for the codec.
+QualityRange qualityRangeForCodec(const QString &codec);
+
+// Valid "profile" values for the codec, the default first. Empty when the codec has none:
+// ProRes: hq, proxy, lt, standard, 4444, 4444xq; APV: 422, 444 (chroma format, combined
+// with the bit depth into APV profile 422-10, 444-12, ...); HAP: hap, hap_alpha, hap_q.
+QStringList codecProfilesForCodec(const QString &codec);
+
+// Returns profile when it is valid for the codec, otherwise the codec's default profile
+// (empty when the codec has no profiles).
+QString resolvedCodecProfile(const QString &codec, const QString &profile);
+
+// Encoding bit depths the codec supports, the default first. Empty when the bit depth
+// is fixed by the codec.
+QList<int> bitDepthsForCodec(const QString &codec);
+
+// Returns bitDepth when the codec supports it, otherwise the nearest supported depth.
+int resolvedBitDepth(const QString &codec, int bitDepth);
+
+// True for codecs where every frame is a keyframe, so GOP settings do not apply.
+bool isIntraOnlyCodec(const QString &codec);
 
 // Encoding configuration: a JSON file, similar to an SGCT configuration, that lists named
 // encodings and pairs them with SGCT window names.

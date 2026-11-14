@@ -54,6 +54,7 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     m_encoder->setNvencTune(options.nvencTune);
     m_encoder->setNvencHardwareFrames(options.nvencHardwareFrames);
     m_encoder->setEncodingBitDepth(options.encodingBitDepth);
+    m_encoder->setCodecProfile(options.codecProfile);
     m_encoder->setParameterFile(options.parameterFile);
     m_encoder->setInputPixelFormat(AV_PIX_FMT_BGR24);
     if (!m_encoder->init(m_output, resolution.x, resolution.y, options.pixrate, options.maxEncoderThreads)) {

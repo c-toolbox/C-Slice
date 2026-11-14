@@ -37,6 +37,7 @@ public:
         std::string nvencTune = "hq";
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
+        std::string codecProfile;
         std::filesystem::path parameterFile;
         int pixrate = 6;
         unsigned int maxEncoderThreads = 16;

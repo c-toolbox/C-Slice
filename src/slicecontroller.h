@@ -347,6 +347,13 @@ public:
     // path is empty), and saving an edited document, which then becomes the active config.
     Q_INVOKABLE QString encodingConfigPath() const;
     Q_INVOKABLE QStringList containerSuffixesForCodec(const QString &codec) const;
+    // Per-codec encoding rules for the UI: { "min", "max" } of the quality value, the
+    // "profile" values (default first), the bit depths (default first) and whether GOP
+    // settings apply.
+    Q_INVOKABLE QVariantMap qualityRangeForCodec(const QString &codec) const;
+    Q_INVOKABLE QStringList codecProfilesForCodec(const QString &codec) const;
+    Q_INVOKABLE QVariantList bitDepthsForCodec(const QString &codec) const;
+    Q_INVOKABLE bool isIntraOnlyCodec(const QString &codec) const;
     Q_INVOKABLE QVariantMap loadEncodingConfigDocument(const QString &path) const;
     Q_INVOKABLE QString saveEncodingConfigDocument(const QString &path, const QVariantMap &document);
 
@@ -593,6 +600,7 @@ private:
         QString preset;
         QString libxTune;
         QString nvencTune;
+        QString codecProfile;  // ProRes profile, APV chroma format or HAP format; empty for none
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
         int pixrate = 6;
