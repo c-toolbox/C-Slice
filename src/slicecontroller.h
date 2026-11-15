@@ -22,6 +22,7 @@
 #include <QTimer>
 #include <QUuid>
 
+#include "slicecodecsettings.h"
 #include "sliceencodingconfig.h"
 
 class SliceEstimateThread;
@@ -93,7 +94,6 @@ class SliceController : public QObject {
     Q_PROPERTY(QString nvencTune READ nvencTune WRITE setNvencTune NOTIFY nvencTuneChanged)
     Q_PROPERTY(bool nvencHardwareFrames READ nvencHardwareFrames WRITE setNvencHardwareFrames NOTIFY nvencHardwareFramesChanged)
     Q_PROPERTY(int encodingBitDepth READ encodingBitDepth WRITE setEncodingBitDepth NOTIFY encodingBitDepthChanged)
-    Q_PROPERTY(int pixrate READ pixrate WRITE setPixrate NOTIFY pixrateChanged)
     Q_PROPERTY(int constantQuality READ constantQuality WRITE setConstantQuality NOTIFY constantQualityChanged)
     Q_PROPERTY(int crf READ crf WRITE setCrf NOTIFY crfChanged)
     Q_PROPERTY(int cq READ cq WRITE setCq NOTIFY cqChanged)
@@ -325,8 +325,6 @@ public:
     int encodingBitDepth() const;
     void setEncodingBitDepth(int encodingBitDepth);
 
-    int pixrate() const;
-    void setPixrate(int pixrate);
 
     int constantQuality() const;
     void setConstantQuality(int constantQuality);
@@ -371,6 +369,21 @@ public:
     Q_INVOKABLE QVariantList bitDepthsForCodec(const QString &codec) const;
     Q_INVOKABLE bool isIntraOnlyCodec(const QString &codec) const;
     Q_INVOKABLE QVariantMap loadEncodingConfigDocument(const QString &path) const;
+
+    // Per-codec startup settings (data/codecs/codec-settings.json). selectCodec() is the
+    // codec choice of the Encoding section: it keeps the values of the codec that is left
+    // for this session and gives the new codec its values from this session, otherwise
+    // its startup settings. setCodec() only changes the codec.
+    Q_INVOKABLE void selectCodec(const QString &codec);
+    Q_INVOKABLE QString codecStartupSettingsPath() const;
+    // { codec: { "preset", "tune", "quality", "profile", "tileSize", "bitDepth",
+    //            "nvencHardwareFrames", "gopSizeSeconds", "useOnlyIframes", "parameterFile" } }
+    // with only the fields that apply to each codec.
+    Q_INVOKABLE QVariantMap codecStartupSettings() const;
+    Q_INVOKABLE QVariantMap defaultCodecStartupSettings() const;
+    // The current encoding values as startup settings of the current codec.
+    Q_INVOKABLE QVariantMap currentCodecStartupSettings() const;
+    Q_INVOKABLE bool saveCodecStartupSettings(const QVariantMap &settings);
     Q_INVOKABLE QString saveEncodingConfigDocument(const QString &path, const QVariantMap &document);
 
     bool useOnlyIframes() const;
@@ -511,7 +524,6 @@ Q_SIGNALS:
     void nvencTuneChanged();
     void nvencHardwareFramesChanged();
     void encodingBitDepthChanged();
-    void pixrateChanged();
     void constantQualityChanged();
     void crfChanged();
     void cqChanged();
@@ -622,13 +634,18 @@ private:
         QString tileSize;      // APV tile size "WxH" in pixels or "auto"; empty for codecs without tiles
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
-        int pixrate = 6;
         int constantQuality = 23;
         QString parameterFile;  // resolved path, empty for none
         bool useOnlyIframes = false;
         double gopSizeSeconds = 1.0;
     };
     OutputEncoding uiEncoding() const;
+    // Values of the codec for this session: those kept by selectCodec(), otherwise the
+    // startup settings.
+    CSlice::CodecSettings sessionCodecSettings(const QString &codec) const;
+    CSlice::CodecSettings currentCodecSettings() const;
+    void applyCodecSettings(const CSlice::CodecSettings &settings);
+    void reloadCodecStartupSettings();
     OutputEncoding encodingForOutput(const QString &identifier) const;
     bool anyEnabledMovieOutput() const;
     void appendEncodingArguments(QStringList &arguments, const OutputEncoding &encoding) const;
@@ -703,7 +720,6 @@ private:
     QString m_nvencTune = QStringLiteral("High quality");
     bool m_nvencHardwareFrames = false;
     int m_encodingBitDepth = 8;
-    int m_pixrate = 6;
     int m_constantQuality = 23;
     int m_crf = 28;
     int m_cq = 22;
@@ -715,6 +731,9 @@ private:
     QString m_parameterFile;
     QString m_encodingConfig;
     CSlice::EncodingConfig m_encodingConfigData;
+    CSlice::CodecSettingsStore m_codecStartupSettings;
+    // Values of codecs picked earlier in this session, keyed by normalized codec name.
+    QHash<QString, CSlice::CodecSettings> m_codecSessionSettings;
     QString m_encodingConfigStatus;
     bool m_preferNtscOutputFrameRates = false;
     bool m_preferMatroska = false;
@@ -826,7 +845,6 @@ public:
         QString nvencTune;
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
-        int pixrate = 6;
         int constantQuality = 23;
         int crf = 28;
         int cq = 22;

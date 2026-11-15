@@ -40,7 +40,6 @@ public:
         std::string codecProfile;
         std::string tileSize;
         std::filesystem::path parameterFile;
-        int pixrate = 6;
         unsigned int maxEncoderThreads = 16;
         bool useOnlyIframes = false;
         int gopSize = 1;

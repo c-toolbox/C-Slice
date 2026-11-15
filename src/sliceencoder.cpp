@@ -353,12 +353,11 @@ void SliceEncoder::setInputPixelFormat(AVPixelFormat pixelFormat)
     m_inputBytesPerPixel = bytesPerPixelForFormat(pixelFormat);
 }
 
-bool SliceEncoder::init(const std::filesystem::path &filename, int width, int height, int pixrate, unsigned int maxEncoderThreads)
+bool SliceEncoder::init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads)
 {
     cleanup();
     m_width = width;
     m_height = height;
-    m_pixrate = std::max(1, pixrate);
     m_frameCounter = 0;
 
     const std::string filenameString = filename.string();
@@ -678,7 +677,7 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     encoder.setFrameRate(1, 1);
     encoder.setParameterFile(parameterFile);
     encoder.setInputPixelFormat(AV_PIX_FMT_BGR24);
-    if (!encoder.init(filename, width, height, 6, 1)) {
+    if (!encoder.init(filename, width, height, 1)) {
         return false;
     }
     return encoder.encodeRgbaPixelsNow(bgrPixels);
@@ -878,7 +877,9 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
     }
 
     if (m_constantQuality < 0) {
-        const int rate = m_pixrate * m_width * m_height;
+        // Only when no quality was set: a fixed bitrate of 6 bits per pixel.
+        constexpr int bitsPerPixel = 6;
+        const int rate = bitsPerPixel * m_width * m_height;
         m_codecContext->bit_rate = rate;
         m_codecContext->rc_min_rate = rate;
         m_codecContext->rc_max_rate = rate;

@@ -69,7 +69,7 @@ Output command-line arguments use the SGCT window name instead of a generated ch
 
 ## Encoding
 
-C-Slice uses FFmpeg for encoding. The **Encoding** section controls codec, preset, pixel rate, constant quality, frame rate, container preference, and optional parameter JSON.
+C-Slice uses FFmpeg for encoding. The **Encoding** section controls codec, preset, constant quality, frame rate, container preference, and optional parameter JSON.
 
 Parameter presets are stored in `data/slice/parameters` and can be adjusted or replaced for local production needs.
 

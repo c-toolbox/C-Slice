@@ -39,7 +39,28 @@ Quality controls depend on codec. Lower values give higher quality in every case
 | APV | **QP** | 0–63 |
 | APV Vulkan | **QP** | 0–255 |
 
-MPEG, VP8/VP9, ProRes and APV share one QScale value in the UI. When it is outside a codec's range, the nearest valid value is used.
+Each codec keeps its own quality, preset, tune, profile, tile size, bit depth, GOP and parameter-file values. When you pick a codec in the **Encoding** section it gets the values it had earlier in the session, otherwise its startup settings from **Preferences > Codecs** (stored in `data/codecs/codec-settings.json`). When a value is outside a codec's range, the nearest valid value is used.
+
+### Codec startup settings
+
+The built-in startup settings are:
+
+| Codec | Startup settings |
+| --- | --- |
+| H.264, H.265 | CRF 28, preset `ultrafast`, tune `fastdecode`, 10-bit, GOP 1.0 s |
+| H.264 NVENC, H.265 NVENC | CQ 26, preset High quality (P6), tune High quality, 10-bit, GOP 1.0 s |
+| MPEG-1, MPEG-2, MPEG-4 | QScale 4, GOP 0.5 s |
+| VP8 / VP9 | QScale 10 / 24, GOP 1.0 s |
+| HAP | format `hap`, parameter file `parameters/hap.json` (12 chunks for multithreaded decoding) |
+| ProRes | profile `standard` (422), QScale 0 |
+| APV, APV Vulkan | chroma `422`, 10-bit, tile size `auto`, QP 32, preset `medium` (software APV) |
+| FFV1 | 10-bit |
+| JPEG | QScale 2 |
+
+The ProRes and APV settings target real-time 8K 60 fps playback at a small file size without visible quality loss:
+
+- **ProRes 422 (standard)** is visually lossless for delivery at about two thirds of the HQ data rate (about 3.3 Gbit/s instead of 5 Gbit/s at 8K60). QScale `0` lets the encoder size every frame from the profile, which gives a steady data rate. The 4444 profiles add data and decoding work.
+- **APV 422-10** is the lightest APV profile to decode. 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. `auto` tiles split each frame into as many tiles as the Vulkan GPU decoder can decode in parallel. QP 32, the OpenAPV default, gives small files with very little visible loss. For critical content such as dark gradients, lower it (for example to 28), at the cost of larger files and more decoding work. The software APV preset only changes the encoding effort, not the decoding cost.
 
 HAP and FFV1 have no quality setting. FFV1 is lossless, and HAP quality is set by its format.
 
@@ -158,7 +179,7 @@ You can also build an encoding config without editing JSON. Open **File > Edit E
 
 ### Encoding fields
 
-Every field except `name` is optional. A field you leave out takes the value from the **Encoding** section, using the value that matches the encoding's codec. For example, an NVENC encoding without `quality` uses the CQ value, and one without `preset` uses the NVENC preset.
+Every field except `name` is optional. If the encoding uses the codec selected in the **Encoding** section, a field you leave out takes the value from that section. Otherwise it takes the value from that codec's settings for the session: its startup settings, or the values it had when it was last picked in the **Encoding** section. For example, `{ "name": "node-playback", "codec": "APV" }` encodes with the APV startup settings.
 
 | Field | Meaning |
 | --- | --- |
@@ -166,7 +187,6 @@ Every field except `name` is optional. A field you leave out takes the value fro
 | `codec` | A codec name as shown in the UI: `H264`, `H265 NVENC`, `Hap`, `ProRes`, `PNG`, … |
 | `container` | Output suffix such as `.mp4` or `.mkv`. It is ignored if the codec does not support it. |
 | `quality` | CRF, CQ, QScale or QP, depending on the codec. The range depends on the codec (see [Frame rate and quality](#frame-rate-and-quality)). A value outside the range is logged and the nearest valid value is used. |
-| `pixrate` | Pixel rate for codecs without a quality setting. |
 | `preset` | Encoder preset (libx264/libx265, NVENC, or software APV). |
 | `tune` | libx264/libx265 tune, or NVENC tune for NVENC codecs. |
 | `profile` | ProRes profile, APV chroma format, or HAP format (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and the codec default is used. |

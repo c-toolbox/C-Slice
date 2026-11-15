@@ -33,6 +33,8 @@ set(CSLICE_SOURCE_FILES
     sliceapplication.h
     slicecaptureoutput.cpp
     slicecaptureoutput.h
+    slicecodecsettings.cpp
+    slicecodecsettings.h
     slicecontroller.cpp
     slicecontroller.h
     sliceencoder.cpp

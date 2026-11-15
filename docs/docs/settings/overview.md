@@ -22,4 +22,4 @@ These settings are reflected in the **Command preview** panel before the node pr
 
 ## Startup defaults
 
-Preferences are saved in the user configuration file `C-Slice/CSLICE.conf`. Defaults include SGCT configuration paths, first file dialog locations, mapping defaults, encoder defaults, and advanced performance settings.
+Preferences are saved in the user configuration file `C-Slice/CSLICE.conf`. Defaults include SGCT configuration paths, first file dialog locations, mapping defaults, the startup codec and frame rate, and advanced performance settings. The encoding values of each codec are saved separately in `data/codecs/codec-settings.json`.

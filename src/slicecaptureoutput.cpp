@@ -58,7 +58,7 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     m_encoder->setTileSize(options.tileSize);
     m_encoder->setParameterFile(options.parameterFile);
     m_encoder->setInputPixelFormat(AV_PIX_FMT_BGR24);
-    if (!m_encoder->init(m_output, resolution.x, resolution.y, options.pixrate, options.maxEncoderThreads)) {
+    if (!m_encoder->init(m_output, resolution.x, resolution.y, options.maxEncoderThreads)) {
         m_encoder.reset();
         m_active = false;
         return false;

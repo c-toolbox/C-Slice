@@ -12,6 +12,7 @@ In a source checkout, the files are stored under `data`:
 ```text
 data/
   configs/
+  codecs/
   parameters/
   encodings/
   audio-channel-layouts.json
@@ -26,6 +27,7 @@ bin/
   C-Slice.exe
   data/
     configs/
+    codecs/
     parameters/
     encodings/
     audio-channel-layouts.json
@@ -35,6 +37,22 @@ bin/
 ## Configuration files
 
 `data/configs/*.json` contains SGCT configurations. C-Slice reads the `nodes` and `windows` entries from the selected file and lists every renderable window in the **Outputs** section.
+
+## Codec settings
+
+`data/codecs/codec-settings.json` contains the startup encoding values of every codec: quality, preset, tune, profile, tile size, bit depth, GOP, and parameter file. **Preferences > Codecs** edits this file. A codec or value that is missing from the file uses the built-in default. Each entry can have a `notes` text that C-Slice shows on the Codecs page but does not otherwise use.
+
+```json
+{
+  "version": 1,
+  "codecs": {
+    "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
+              "gopSizeSeconds": 1, "useOnlyIframes": false, "parameterFile": "" },
+    "APV":  { "preset": "medium", "quality": 32, "profile": "422", "tileSize": "auto",
+              "bitDepth": 10, "parameterFile": "" }
+  }
+}
+```
 
 ## Parameter files
 

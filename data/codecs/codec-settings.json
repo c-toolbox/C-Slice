@@ -1,0 +1,109 @@
+{
+    "version": 1,
+    "codecs": {
+        "MPEG-1": {
+            "quality": 4,
+            "gopSizeSeconds": 0.5,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "MPEG-2": {
+            "quality": 4,
+            "gopSizeSeconds": 0.5,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "MPEG-4": {
+            "quality": 4,
+            "gopSizeSeconds": 0.5,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "H264": {
+            "preset": "ultrafast",
+            "tune": "fastdecode",
+            "quality": 28,
+            "bitDepth": 10,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "H265": {
+            "preset": "ultrafast",
+            "tune": "fastdecode",
+            "quality": 28,
+            "bitDepth": 10,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "H264 NVENC": {
+            "preset": "High quality (P6)",
+            "tune": "High quality",
+            "quality": 26,
+            "bitDepth": 10,
+            "nvencHardwareFrames": false,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "H265 NVENC": {
+            "preset": "High quality (P6)",
+            "tune": "High quality",
+            "quality": 26,
+            "bitDepth": 10,
+            "nvencHardwareFrames": false,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "VP8": {
+            "quality": 10,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "VP9": {
+            "quality": 24,
+            "gopSizeSeconds": 1,
+            "useOnlyIframes": false,
+            "parameterFile": ""
+        },
+        "Hap": {
+            "profile": "hap",
+            "parameterFile": "parameters/hap.json"
+        },
+        "ProRes": {
+            "profile": "standard",
+            "quality": 0,
+            "parameterFile": "",
+            "notes": "Real-time 8K 60 fps playback. ProRes 422 (standard) is visually lossless for delivery at about two thirds of the HQ data rate (about 3.3 Gbit/s instead of 5 Gbit/s at 8K60), which keeps disk and decoder load within real-time limits. Quality 0 lets prores_ks size every frame from the profile, giving a steady data rate; 1..64 is a fixed quantiser instead. 4:2:2 decodes faster than the 4444 profiles."
+        },
+        "FFV1": {
+            "bitDepth": 10,
+            "parameterFile": ""
+        },
+        "APV": {
+            "preset": "medium",
+            "quality": 32,
+            "profile": "422",
+            "tileSize": "auto",
+            "bitDepth": 10,
+            "parameterFile": "",
+            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles split each frame into as many tiles as the Vulkan decoder can work on in parallel. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
+        },
+        "APV Vulkan": {
+            "quality": 32,
+            "profile": "422",
+            "tileSize": "auto",
+            "bitDepth": 10,
+            "parameterFile": "",
+            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles split each frame into as many tiles as the Vulkan decoder can work on in parallel. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
+        },
+        "PNG": {},
+        "JPEG": {
+            "quality": 2
+        },
+        "TGA": {}
+    }
+}

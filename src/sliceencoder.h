@@ -61,7 +61,7 @@ public:
     void setParameterFile(std::filesystem::path filePath);
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
-    bool init(const std::filesystem::path &filename, int width, int height, int pixrate, unsigned int maxEncoderThreads);
+    bool init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads);
     bool addRgbaPixels(const unsigned char *pixels);
     bool isOk() const;
     bool usingNvencHardwareFrames() const;
@@ -128,7 +128,6 @@ private:
     int m_frameCounter = 0;
     int m_width = 0;
     int m_height = 0;
-    int m_pixrate = 6;
     int m_outputFrameRateNum = 1;
     int m_outputFrameRateDen = 30;
     int m_inputFrameRateNum = 30;

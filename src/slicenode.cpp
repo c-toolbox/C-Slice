@@ -72,7 +72,6 @@ enum class SliceInputType {
 
 struct EncodingSettings {
     std::string codec = "H264";
-    int pixrate = 6;
     int constantQuality = 23;
     std::string preset = "ultrafast";
     std::string libxTune = "fastdecode";
@@ -705,7 +704,8 @@ bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i,
         settings.codec = arguments[++i];
     }
     else if (arg == "-pixrate" && hasValue(arguments, i)) {
-        settings.pixrate = std::max(1, toInt(arguments[++i], settings.pixrate));
+        // No longer used; accepted so command lines from older versions still parse.
+        ++i;
     }
     else if (arg == "-constantquality" && hasValue(arguments, i)) {
         settings.constantQuality = std::clamp(toInt(arguments[++i], settings.constantQuality), 0, 255);
@@ -1666,7 +1666,6 @@ void initializeEncoders()
         options.parameterFile = encoding.parameterFile;
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;
-        options.pixrate = encoding.pixrate;
         options.maxEncoderThreads = static_cast<unsigned int>(job.maxEncoderThreads);
 
         if (!output.initializeMovie(*windows[*outputIndex], options)) {

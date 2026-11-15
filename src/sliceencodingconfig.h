@@ -29,7 +29,6 @@ struct EncodingProfile {
     std::optional<QString> tileSize;       // APV tile size "WxH" in pixels, or "auto"
     std::optional<QString> parameterFile;  // empty string clears the UI parameter file
     std::optional<int> quality;            // CRF, CQ, QScale or QP, depending on codec (see qualityRangeForCodec)
-    std::optional<int> pixrate;
     std::optional<int> bitDepth;
     std::optional<bool> nvencHardwareFrames;
     std::optional<bool> useOnlyIframes;

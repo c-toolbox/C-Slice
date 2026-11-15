@@ -107,6 +107,10 @@ Kirigami.ApplicationWindow {
         return cleanVersion
     }
 
+    // Encoding options follow one rule: an option the codec does not use is hidden; an
+    // option the codec uses is disabled only while encoding is off (benchmark mode).
+    readonly property bool encodingActive: !controller.runWithoutEncoding
+
     function isMovieCodec(codec) {
         return codec !== "PNG" && codec !== "JPEG" && codec !== "TGA"
     }
@@ -261,10 +265,6 @@ Kirigami.ApplicationWindow {
             return qsTr("HAP format")
         }
         return qsTr("Profile")
-    }
-
-    function hasBitrate(codec) {
-        return isMovieCodec(codec) && !hasQuality(codec) && codec !== "FFV1"
     }
 
     function qualityLabel(codec) {
@@ -2052,38 +2052,49 @@ Kirigami.ApplicationWindow {
                                     currentIndex: model.indexOf(controller.codec)
                                     onCurrentIndexChanged: if (currentIndex < 0 && model.indexOf(controller.codec) >= 0) currentIndex = model.indexOf(controller.codec)
                                     onActivated: {
-                                        controller.codec = currentText
+                                        // Gives the codec its startup settings (or the values it had
+                                        // earlier in this session).
+                                        controller.selectCodec(currentText)
                                         updateEncodingPreset()
                                     }
                                 }
                                 ComboBox {
                                     id: containerCombo
                                     Layout.preferredWidth: Kirigami.Units.gridUnit * 5
-                                    enabled: controller.outputContainerSuffixes.length > 1
+                                    visible: controller.outputContainerSuffixes.length > 1
+                                    enabled: encodingActive
                                     model: controller.outputContainerSuffixes
                                     currentIndex: Math.max(0, model.indexOf(controller.outputContainerSuffix))
                                     onActivated: controller.outputContainerSuffix = currentText
                                 }
+                                // The codec has a single container: show it, there is nothing to choose.
+                                Label {
+                                    visible: !containerCombo.visible
+                                    text: controller.outputContainerSuffix
+                                    opacity: 0.7
+                                }
                             }
 
-                            FormLabel { text: qsTr("Frame rate"); enabled: isMovieCodec(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Frame rate"); visible: isMovieCodec(controller.codec); enabled: encodingActive }
                             RowLayout {
-                                enabled: isMovieCodec(controller.codec) && !controller.runWithoutEncoding
+                                visible: isMovieCodec(controller.codec)
+                                enabled: encodingActive
                                 ComboBox {
                                     id: frameRatePresetCombo
                                     model: [ "30", "60", "29.97", "59.94", qsTr("Custom") ]
                                     currentIndex: frameRatePresetIndex(controller.frameRateNum, controller.frameRateDen)
                                     onActivated: setFrameRatePreset(currentIndex)
                                 }
-                                SpinBox { from: 1; to: 100000; value: controller.frameRateNum; enabled: parent.enabled && frameRatePresetCombo.currentIndex === 4; onValueModified: controller.frameRateNum = value }
-                                Label { text: "/"; enabled: parent.enabled && frameRatePresetCombo.currentIndex === 4 }
-                                SpinBox { from: 1; to: 100000; value: controller.frameRateDen; enabled: parent.enabled && frameRatePresetCombo.currentIndex === 4; onValueModified: controller.frameRateDen = value }
+                                SpinBox { from: 1; to: 100000; value: controller.frameRateNum; visible: frameRatePresetCombo.currentIndex === 4; onValueModified: controller.frameRateNum = value }
+                                Label { text: "/"; visible: frameRatePresetCombo.currentIndex === 4 }
+                                SpinBox { from: 1; to: 100000; value: controller.frameRateDen; visible: frameRatePresetCombo.currentIndex === 4; onValueModified: controller.frameRateDen = value }
                             }
 
-                            FormLabel { text: qsTr("Preset"); enabled: hasPreset(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Preset"); visible: hasPreset(controller.codec); enabled: encodingActive }
                             ComboBox {
                                 id: presetCombo
-                                enabled: hasPreset(controller.codec) && !controller.runWithoutEncoding
+                                visible: hasPreset(controller.codec)
+                                enabled: encodingActive
                                 model: presetModel(controller.codec)
                                 currentIndex: Math.max(0, model.indexOf(controller.preset))
                                 onModelChanged: updateEncodingPreset()
@@ -2091,32 +2102,34 @@ Kirigami.ApplicationWindow {
                                 onActivated: controller.preset = currentText
                             }
 
-                            FormLabel { text: qsTr("Tune"); enabled: isTuneCodec(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Tune"); visible: isTuneCodec(controller.codec); enabled: encodingActive }
                             ComboBox {
                                 id: tuneCombo
-                                enabled: isTuneCodec(controller.codec) && !controller.runWithoutEncoding
+                                visible: isTuneCodec(controller.codec)
+                                enabled: encodingActive
                                 model: tuneModel(controller.codec)
                                 currentIndex: Math.max(0, model.indexOf(tuneValue(controller.codec)))
                                 onCurrentIndexChanged: if (currentIndex < 0 && model.indexOf(tuneValue(controller.codec)) >= 0) currentIndex = model.indexOf(tuneValue(controller.codec))
                                 onActivated: setTuneValue(controller.codec, currentText)
                             }
 
-                            FormLabel { text: qsTr("Bit depth"); enabled: supportsEncodingBitDepth(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Bit depth"); visible: supportsEncodingBitDepth(controller.codec); enabled: encodingActive }
                             ComboBox {
-                                enabled: supportsEncodingBitDepth(controller.codec) && !controller.runWithoutEncoding
-                                model: supportsEncodingBitDepth(controller.codec) ? bitDepthModel(controller.codec) : [ "8-bit" ]
-                                currentIndex: supportsEncodingBitDepth(controller.codec) ? bitDepthIndex(controller.codec, controller.encodingBitDepth) : 0
+                                visible: supportsEncodingBitDepth(controller.codec)
+                                enabled: encodingActive
+                                model: bitDepthModel(controller.codec)
+                                currentIndex: bitDepthIndex(controller.codec, controller.encodingBitDepth)
                                 onActivated: controller.encodingBitDepth = bitDepthAt(controller.codec, currentIndex)
                             }
 
                             FormLabel {
                                 text: profileLabel(controller.codec)
-                                visible: profileModel(controller.codec).length > 0 && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: profileModel(controller.codec).length > 0
+                                enabled: encodingActive
                             }
                             ComboBox {
-                                visible: profileModel(controller.codec).length > 0 && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: profileModel(controller.codec).length > 0
+                                enabled: encodingActive
                                 model: profileModel(controller.codec)
                                 currentIndex: Math.max(0, model.indexOf(profileValue(controller.codec)))
                                 onActivated: controller.setCodecProfileFor(controller.codec, currentText)
@@ -2127,12 +2140,12 @@ Kirigami.ApplicationWindow {
 
                             FormLabel {
                                 text: qsTr("Tile size")
-                                visible: tileSizeModel(controller.codec).length > 0 && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: tileSizeModel(controller.codec).length > 0
+                                enabled: encodingActive
                             }
                             ComboBox {
-                                visible: tileSizeModel(controller.codec).length > 0 && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: tileSizeModel(controller.codec).length > 0
+                                enabled: encodingActive
                                 model: tileSizeModel(controller.codec)
                                 currentIndex: Math.max(0, model.indexOf(tileSizeValue(controller.codec)))
                                 onActivated: controller.setCodecTileSizeFor(controller.codec, currentText)
@@ -2142,35 +2155,23 @@ Kirigami.ApplicationWindow {
                             }
 
                             FormLabel {
-                                text: qsTr("Pixel rate")
-                                visible: hasBitrate(controller.codec) && !controller.runWithoutEncoding
-                                enabled: visible
-                            }
-                            SpinBox {
-                                visible: hasBitrate(controller.codec) && !controller.runWithoutEncoding
-                                enabled: visible
-                                from: 1
-                                to: 500
-                                value: controller.pixrate
-                                onValueModified: controller.pixrate = value
-                            }
-                            FormLabel {
                                 text: qualityLabel(controller.codec)
-                                visible: hasQuality(controller.codec) && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: hasQuality(controller.codec)
+                                enabled: encodingActive
                             }
                             SpinBox {
-                                visible: hasQuality(controller.codec) && !controller.runWithoutEncoding
-                                enabled: visible
+                                visible: hasQuality(controller.codec)
+                                enabled: encodingActive
                                 from: qualityRange(controller.codec).min
                                 to: qualityRange(controller.codec).max
                                 value: qualityValue(controller.codec)
                                 onValueModified: setQualityValue(controller.codec, value)
                             }
 
-                            FormLabel { text: qsTr("GOP Size"); enabled: hasGop(controller.codec) && !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("GOP Size"); visible: hasGop(controller.codec); enabled: encodingActive }
                             RowLayout {
-                                enabled: hasGop(controller.codec) && !controller.runWithoutEncoding
+                                visible: hasGop(controller.codec)
+                                enabled: encodingActive
 
                                 SpinBox {
                                     id: gopSizeSpin
@@ -2209,18 +2210,18 @@ Kirigami.ApplicationWindow {
                                 }
                             }
 
-                            FormLabel { text: qsTr("Parameter JSON"); enabled: !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Parameter JSON"); enabled: encodingActive }
                             RowLayout {
                                 Layout.fillWidth: true
-                                enabled: !controller.runWithoutEncoding
+                                enabled: encodingActive
                                 TextField { text: controller.parameterFile; Layout.fillWidth: true; onEditingFinished: controller.parameterFile = text }
                                 BrowseButton { dialog: parameterDialog; icon.name: "configure" }
                             }
 
-                            FormLabel { text: qsTr("Encoding config"); enabled: !controller.runWithoutEncoding }
+                            FormLabel { text: qsTr("Encoding config"); enabled: encodingActive }
                             RowLayout {
                                 Layout.fillWidth: true
-                                enabled: !controller.runWithoutEncoding
+                                enabled: encodingActive
                                 TextField {
                                     text: controller.encodingConfig
                                     placeholderText: qsTr("None (same encoding for all outputs)")

@@ -256,7 +256,6 @@ Dialog {
         }
         case "profile": return controller.codecProfileFor(codec)
         case "tileSize": return controller.codecTileSizeFor(codec)
-        case "pixrate": return controller.pixrate
         case "preset": return helpers.isNvencCodec(codec) ? controller.nvencPreset : controller.softwarePreset
         case "tune": return helpers.tuneValue(codec)
         case "bitDepth": return helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
@@ -284,7 +283,6 @@ Dialog {
         const encoding = { "name": uniqueName(codec.toLowerCase().replace(/ /g, "-")), "codec": codec }
         encoding.container = controller.outputContainerSuffix
         if (helpers.hasQuality(codec)) encoding.quality = uiDefaultFor(codec, "quality")
-        if (helpers.hasBitrate(codec)) encoding.pixrate = controller.pixrate
         if (helpers.hasPreset(codec)) encoding.preset = controller.preset
         if (helpers.isTuneCodec(codec)) encoding.tune = helpers.tuneValue(codec)
         if (helpers.profileModel(codec).length > 0) encoding.profile = controller.codecProfileFor(codec)
@@ -411,7 +409,7 @@ Dialog {
         nameField.text = encoding ? encoding.name : ""
         const codec = currentCodec()
 
-        for (const check of [ codecSet, containerSet, qualitySet, pixrateSet, presetSet, tuneSet, profileSet, tileSizeSet, bitDepthSet,
+        for (const check of [ codecSet, containerSet, qualitySet, presetSet, tuneSet, profileSet, tileSizeSet, bitDepthSet,
                               nvencHardwareFramesSet, gopSet, iframesSet, parameterFileSet ]) {
             check.checked = hasField(check.key)
         }
@@ -419,7 +417,6 @@ Dialog {
         codecCombo.currentIndex = codecCombo.model.indexOf(codec)
         containerCombo.currentIndex = containerCombo.model.indexOf(fieldValue("container", uiDefault("container")))
         qualitySpin.value = fieldValue("quality", uiDefault("quality"))
-        pixrateSpin.value = fieldValue("pixrate", controller.pixrate)
         presetCombo.currentIndex = presetCombo.model.indexOf(fieldValue("preset", uiDefault("preset")))
         tuneCombo.currentIndex = tuneCombo.model.indexOf(fieldValue("tune", uiDefault("tune")))
         profileCombo.currentIndex = Math.max(0, profileCombo.model.indexOf(fieldValue("profile", uiDefault("profile"))))
@@ -583,18 +580,6 @@ Dialog {
                             to: dialog.helpers ? dialog.helpers.qualityRange(dialog.currentCodec()).max : 51
                             editable: true
                             onValueModified: dialog.setField("quality", value)
-                        }
-
-                        Label { text: qsTr("Pixel rate"); visible: pixrateSpin.visible }
-                        FieldCheck { id: pixrateSet; key: "pixrate"; visible: pixrateSpin.visible }
-                        SpinBox {
-                            id: pixrateSpin
-                            visible: dialog.helpers ? dialog.helpers.hasBitrate(dialog.currentCodec()) : false
-                            enabled: pixrateSet.checked
-                            from: 1
-                            to: 500
-                            editable: true
-                            onValueModified: dialog.setField("pixrate", value)
                         }
 
                         Label { text: qsTr("Preset"); visible: presetCombo.visible }

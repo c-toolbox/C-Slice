@@ -220,7 +220,6 @@ EncodingConfig EncodingConfig::load(const QString &filePath)
         profile.tileSize = optionalString(object, QStringLiteral("tileSize"));
         profile.parameterFile = optionalString(object, QStringLiteral("parameterFile"));
         profile.quality = optionalInt(object, QStringLiteral("quality"));
-        profile.pixrate = optionalInt(object, QStringLiteral("pixrate"));
         profile.bitDepth = optionalInt(object, QStringLiteral("bitDepth"));
         profile.nvencHardwareFrames = optionalBool(object, QStringLiteral("nvencHardwareFrames"));
         profile.useOnlyIframes = optionalBool(object, QStringLiteral("useOnlyIframes"));

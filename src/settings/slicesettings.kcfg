@@ -94,7 +94,7 @@
       <default>25</default>
     </entry>
     <entry name="Codec" type="String">
-      <label>Default output codec.</label>
+      <label>Codec selected at startup. Its encoding values come from the per-codec startup settings (data/codecs/codec-settings.json).</label>
       <default>H265</default>
     </entry>
     <entry name="FrameRateNum" type="Int">
@@ -108,62 +108,6 @@
     <entry name="PreferNtscOutputFrameRates" type="Bool">
       <label>Prefer 29.97 and 59.94 output frame rates when 30 and 60 fps input rates are selected.</label>
       <default>false</default>
-    </entry>
-    <entry name="SoftwarePreset" type="String">
-      <label>Default software encoder preset.</label>
-      <default>ultrafast</default>
-    </entry>
-    <entry name="NvencPreset" type="String">
-      <label>Default NVENC encoder preset.</label>
-      <default>High quality (P6)</default>
-    </entry>
-    <entry name="LibxTune" type="String">
-      <label>Default software encoder tune.</label>
-      <default>fastdecode</default>
-    </entry>
-    <entry name="CodecProfiles" type="String">
-      <label>Profile chosen per codec (ProRes profile, APV chroma format, HAP format), as "Codec=profile;...".</label>
-      <default></default>
-    </entry>
-    <entry name="CodecTileSizes" type="String">
-      <label>Tile size chosen per codec (APV), as "Codec=WxH;..." in pixels.</label>
-      <default></default>
-    </entry>
-    <entry name="NvencTune" type="String">
-      <label>Default NVENC encoder tune.</label>
-      <default>High quality</default>
-    </entry>
-    <entry name="NvencHardwareFrames" type="Bool">
-      <label>Use CUDA hardware frames for NVENC encoding when available.</label>
-      <default>false</default>
-    </entry>
-    <entry name="EncodingBitDepth" type="Int">
-      <label>Default encoding bit depth.</label>
-      <default>10</default>
-    </entry>
-    <entry name="CRF" type="Int">
-      <label>Default constant rate factor.</label>
-      <default>28</default>
-    </entry>
-    <entry name="CQ" type="Int">
-      <label>Default constant quality for NVENC.</label>
-      <default>26</default>
-    </entry>
-    <entry name="QScale" type="Int">
-      <label>Default qscale for non-CRF quality codecs.</label>
-      <default>12</default>
-    </entry>
-    <entry name="UseOnlyIframes" type="Bool">
-      <label>Use only I-frames for encoding (all-intra).</label>
-      <default>false</default>
-    </entry>
-    <entry name="GopSizeSeconds" type="Double">
-      <label>GOP size in seconds used when manual I-frame control is enabled.</label>
-      <default>1.0</default>
-    </entry>
-    <entry name="ParamFile" type="String">
-      <label>Default FFmpeg parameter file.</label>
-      <default></default>
     </entry>
     <entry name="EncodingConfig" type="String">
       <label>Encoding config JSON that assigns encodings per SGCT window output. Empty uses the UI encoding for all outputs.</label>

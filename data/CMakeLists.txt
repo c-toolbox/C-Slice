@@ -33,6 +33,10 @@ if(CSLICE_INSTALL_DEPENDENCIES)
         ]])
         install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/parameters" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)
         install(CODE [[
+            message("Copying Codec Settings")
+        ]])
+        install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/codecs" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)
+        install(CODE [[
             message("Copying Encoding Configs")
         ]])
         install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/encodings" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)
