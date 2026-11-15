@@ -121,6 +121,14 @@
       <label>Default software encoder tune.</label>
       <default>fastdecode</default>
     </entry>
+    <entry name="CodecProfiles" type="String">
+      <label>Profile chosen per codec (ProRes profile, APV chroma format, HAP format), as "Codec=profile;...".</label>
+      <default></default>
+    </entry>
+    <entry name="CodecTileSizes" type="String">
+      <label>Tile size chosen per codec (APV), as "Codec=WxH;..." in pixels.</label>
+      <default></default>
+    </entry>
     <entry name="NvencTune" type="String">
       <label>Default NVENC encoder tune.</label>
       <default>High quality</default>

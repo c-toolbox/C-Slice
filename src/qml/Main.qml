@@ -229,9 +229,25 @@ Kirigami.ApplicationWindow {
         return controller.qualityRangeForCodec(codec)
     }
 
-    // Values of the encoding config "profile" field, the default first.
+    // Values of the codec's profile setting, the default first.
     function profileModel(codec) {
         return controller.codecProfilesForCodec(codec)
+    }
+
+    // The profile chosen in the Encoding section for the codec (the codec default when
+    // none is chosen). Reading codecProfiles makes bindings update when it changes.
+    function profileValue(codec) {
+        return controller.codecProfiles !== undefined ? controller.codecProfileFor(codec) : ""
+    }
+
+    // Tile sizes of the codec ("auto" first); empty when the codec has no tile setting.
+    function tileSizeModel(codec) {
+        return controller.tileSizesForCodec(codec)
+    }
+
+    // Reading codecTileSizes makes bindings update when it changes.
+    function tileSizeValue(codec) {
+        return controller.codecTileSizes !== undefined ? controller.codecTileSizeFor(codec) : ""
     }
 
     function profileLabel(codec) {
@@ -2091,6 +2107,38 @@ Kirigami.ApplicationWindow {
                                 model: supportsEncodingBitDepth(controller.codec) ? bitDepthModel(controller.codec) : [ "8-bit" ]
                                 currentIndex: supportsEncodingBitDepth(controller.codec) ? bitDepthIndex(controller.codec, controller.encodingBitDepth) : 0
                                 onActivated: controller.encodingBitDepth = bitDepthAt(controller.codec, currentIndex)
+                            }
+
+                            FormLabel {
+                                text: profileLabel(controller.codec)
+                                visible: profileModel(controller.codec).length > 0 && !controller.runWithoutEncoding
+                                enabled: visible
+                            }
+                            ComboBox {
+                                visible: profileModel(controller.codec).length > 0 && !controller.runWithoutEncoding
+                                enabled: visible
+                                model: profileModel(controller.codec)
+                                currentIndex: Math.max(0, model.indexOf(profileValue(controller.codec)))
+                                onActivated: controller.setCodecProfileFor(controller.codec, currentText)
+                                ToolTip.text: qsTr("ProRes: 4444 profiles encode 4:4:4, the others 4:2:2. APV: chroma format; with the bit depth it gives the APV profile (422-10, 444-12, ...). HAP: hap_q is higher quality, hap_alpha keeps alpha.")
+                                ToolTip.visible: hovered
+                                ToolTip.delay: Kirigami.Units.toolTipDelay
+                            }
+
+                            FormLabel {
+                                text: qsTr("Tile size")
+                                visible: tileSizeModel(controller.codec).length > 0 && !controller.runWithoutEncoding
+                                enabled: visible
+                            }
+                            ComboBox {
+                                visible: tileSizeModel(controller.codec).length > 0 && !controller.runWithoutEncoding
+                                enabled: visible
+                                model: tileSizeModel(controller.codec)
+                                currentIndex: Math.max(0, model.indexOf(tileSizeValue(controller.codec)))
+                                onActivated: controller.setCodecTileSizeFor(controller.codec, currentText)
+                                ToolTip.text: qsTr("APV tile size in pixels. Tiles are encoded and decoded independently, so smaller tiles allow more parallel decoding at a small cost in compression. auto picks the tile size from the output resolution for the fastest decoding with the Vulkan GPU decoder. Tiles below 256x128, or more than 20x20 per frame, need the patched FFmpeg to encode and decode.")
+                                ToolTip.visible: hovered
+                                ToolTip.delay: Kirigami.Units.toolTipDelay
                             }
 
                             FormLabel {

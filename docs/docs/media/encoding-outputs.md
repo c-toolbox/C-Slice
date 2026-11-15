@@ -60,7 +60,35 @@ Some settings only apply to some codecs. The UI and the encoding config editor s
 - **APV:** the chroma format and bit depth together give the APV profile, for example `422-10` or `444-12`.
 - **HAP:** `hap_q` gives higher quality at about twice the size of `hap`. Use `hap_alpha` only when the output needs alpha. Other HAP options, such as `chunks`, go in a parameter JSON file.
 
-The profile is set in an encoding config. Outputs that use the **Encoding** section get the codec's default profile.
+Choose the profile under **Encoding** (labelled **ProRes profile**, **Chroma** or **HAP format**), or with `profile` in an encoding config. Each codec remembers its own choice.
+
+### APV tile size
+
+APV splits each frame into tiles that are encoded and decoded independently. Smaller tiles let a player decode more of a frame in parallel, at a small cost in compression. Set it with **Tile size** under **Encoding**, or with `tileSize` in an encoding config. Each APV codec remembers its own choice.
+
+`auto` is the default. It picks the tile size from the output resolution so that the output decodes fast with FFmpeg's Vulkan (GPU) APV decoder. That decoder decodes each tile on its own, so more, smaller tiles decode faster. `auto` uses as many tiles as a frame can have, but no tiles smaller than 64×48, which only make the file larger.
+
+C-Slice is built against a patched FFmpeg ([eriksunden/FFmpeg](https://github.com/eriksunden/FFmpeg), branch `release/9.1`) that allows up to 64×64 tiles per frame and tiles smaller than 256×128. The APV standard allows at most 20×20 tiles of at least 256×128.
+
+| Output | `auto` with the patched FFmpeg (both encoders) | APV Vulkan, other FFmpeg | APV, other FFmpeg |
+| --- | --- | --- | --- |
+| 1920×1080 | 64×48 (30×23 tiles) | 96×64 | 256×128 |
+| 3840×2160 | 64×48 (60×45 tiles) | 192×112 | 256×128 |
+| 8092×2160 | 128×48 (64×45 tiles) | 416×112 | 416×128 |
+| 7680×4320 | 128×80 (60×54 tiles) | encoder chooses | 384×224 |
+
+Measured with the Vulkan decoder, more tiles decoded 15–36% faster than the standard 20×20 grid (3840×2160 and 8092×2160), for a 1–7% larger file.
+
+Software APV uses liboapv's unconstrained profile (`422-10-UNCONST`, `444-12-UNCONST`, …) for tiles below 256×128 or more than 20×20 tiles. C-Slice checks at startup of an encode whether the FFmpeg build supports it. Without the patched FFmpeg, software APV keeps to the standard limits, and a tile size outside them is replaced by `auto`.
+
+| Codec | Tile sizes (pixels) |
+| --- | --- |
+| APV | `auto`, `64x64`, `128x64`, `128x128`, `256x128`, `256x256`, `512x128`, `512x256`, `1024x512`, `2048x1024` |
+| APV Vulkan | `auto`, `32x32`, `64x32`, `64x64`, `128x64`, `128x128`, `256x64`, `256x128`, `512x64`, `256x256`, `512x128` |
+
+APV Vulkan takes at most 512×128 or 256×256 per tile. When a tile size would give more tiles per frame than the encoder supports (64×64 with the patched FFmpeg, otherwise 20×20), the encoder enlarges the tiles. Tiles at the right and bottom edges are cut to fit the frame.
+
+Outputs with tiles below 256×128 or more than 20×20 tiles are outside the APV standard. They play with the patched FFmpeg, but other APV decoders, including unpatched FFmpeg, reject them. Choose a size of 256×128 or larger, with at most 20×20 tiles, for files that must play elsewhere.
 
 ## Presets and tune
 
@@ -142,6 +170,7 @@ Every field except `name` is optional. A field you leave out takes the value fro
 | `preset` | Encoder preset (libx264/libx265, NVENC, or software APV). |
 | `tune` | libx264/libx265 tune, or NVENC tune for NVENC codecs. |
 | `profile` | ProRes profile, APV chroma format, or HAP format (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and the codec default is used. |
+| `tileSize` | APV tile size in pixels, such as `"512x256"`, or `"auto"` (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and `auto` is used. |
 | `bitDepth` | `8` or `10` for H.264/H.265 and FFV1; `10` or `12` for APV. Other values use the nearest supported depth. |
 | `nvencHardwareFrames` | Use the CUDA hardware-frame input path for NVENC. |
 | `useOnlyIframes`, `gopSizeSeconds` | Keyframe control, as in the UI. Ignored by intra-only codecs (ProRes, APV, HAP, FFV1). |

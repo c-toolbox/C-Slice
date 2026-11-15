@@ -26,6 +26,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
+#include <QMap>
 #include <QVariantMap>
 #include <QWaitCondition>
 #include <QMetaType>
@@ -469,7 +470,7 @@ bool writeSettingsFile(const QString &path, const QVariantMap &values)
         QStringLiteral("PlaneDistance"), QStringLiteral("PlaneHorizontal"), QStringLiteral("PlaneVertical"),
         QStringLiteral("PlaneWidth"), QStringLiteral("PlaneHeight"), QStringLiteral("MaxEncoderThreads"),
         QStringLiteral("ImageBufferingThreadCount"), QStringLiteral("CaptureGpuSlots"), QStringLiteral("ImageErrorBehavior"), QStringLiteral("Codec"),
-        QStringLiteral("FrameRateNum"), QStringLiteral("FrameRateDen"), QStringLiteral("SoftwarePreset"), QStringLiteral("NvencPreset"), QStringLiteral("LibxTune"), QStringLiteral("NvencTune"), QStringLiteral("NvencHardwareFrames"),
+        QStringLiteral("FrameRateNum"), QStringLiteral("FrameRateDen"), QStringLiteral("SoftwarePreset"), QStringLiteral("NvencPreset"), QStringLiteral("LibxTune"), QStringLiteral("CodecProfiles"), QStringLiteral("CodecTileSizes"), QStringLiteral("NvencTune"), QStringLiteral("NvencHardwareFrames"),
         QStringLiteral("EncodingBitDepth"), QStringLiteral("CRF"), QStringLiteral("CQ"), QStringLiteral("QScale"),
         QStringLiteral("ParamFile"), QStringLiteral("EncodingConfig"), QStringLiteral("FirstLeftInputLocation"),
         QStringLiteral("FirstRightInputLocation"), QStringLiteral("FirstOutputDirectoryLocation"), QStringLiteral("PreferMatroska"),
@@ -515,6 +516,8 @@ void applySystemSettingsFile()
     if (values.contains(QStringLiteral("SoftwarePreset"))) SliceSettings::setSoftwarePreset(values.value(QStringLiteral("SoftwarePreset")).toString());
     if (values.contains(QStringLiteral("NvencPreset"))) SliceSettings::setNvencPreset(values.value(QStringLiteral("NvencPreset")).toString());
     if (values.contains(QStringLiteral("LibxTune"))) SliceSettings::setLibxTune(values.value(QStringLiteral("LibxTune")).toString());
+    if (values.contains(QStringLiteral("CodecProfiles"))) SliceSettings::setCodecProfiles(values.value(QStringLiteral("CodecProfiles")).toString());
+    if (values.contains(QStringLiteral("CodecTileSizes"))) SliceSettings::setCodecTileSizes(values.value(QStringLiteral("CodecTileSizes")).toString());
     if (values.contains(QStringLiteral("NvencTune"))) SliceSettings::setNvencTune(values.value(QStringLiteral("NvencTune")).toString());
     if (values.contains(QStringLiteral("NvencHardwareFrames"))) SliceSettings::setNvencHardwareFrames(mapBool(values, QStringLiteral("NvencHardwareFrames"), SliceSettings::nvencHardwareFrames()));
     if (values.contains(QStringLiteral("EncodingBitDepth"))) SliceSettings::setEncodingBitDepth(mapInt(values, QStringLiteral("EncodingBitDepth"), SliceSettings::encodingBitDepth()));
@@ -2102,6 +2105,101 @@ void SliceController::setNvencTune(const QString &nvencTune)
     notifyCommandChanged();
 }
 
+// Per-codec choices are stored as "ProRes=4444;APV=444;APV Vulkan=256x128", so each
+// codec keeps its own choice when the codec is changed. Entries whose value is not in
+// valuesForCodec(codec) are dropped; the result is sorted by codec name.
+static QString normalizedPerCodecValues(const QString &stored, QStringList (*valuesForCodec)(const QString &))
+{
+    QMap<QString, QString> values;
+    for (const QString &entry : stored.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        const qsizetype separator = entry.indexOf(QLatin1Char('='));
+        if (separator <= 0) {
+            continue;
+        }
+        const QString codec = entry.left(separator).trimmed();
+        const QString value = entry.mid(separator + 1).trimmed().toLower();
+        if (valuesForCodec(codec).contains(value)) {
+            values.insert(codec, value);
+        }
+    }
+    QStringList entries;
+    for (auto it = values.cbegin(); it != values.cend(); ++it) {
+        entries << it.key() + QLatin1Char('=') + it.value();
+    }
+    return entries.join(QLatin1Char(';'));
+}
+
+// The stored value for the codec, or an empty string when none is stored.
+static QString perCodecValue(const QString &stored, const QString &codec)
+{
+    const QString prefix = codec.trimmed() + QLatin1Char('=');
+    for (const QString &entry : stored.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        if (entry.startsWith(prefix, Qt::CaseInsensitive)) {
+            return entry.mid(prefix.size());
+        }
+    }
+    return QString();
+}
+
+static QString withPerCodecValue(const QString &stored, const QString &codec, const QString &value)
+{
+    const QString prefix = codec.trimmed() + QLatin1Char('=');
+    QStringList entries;
+    for (const QString &entry : stored.split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+        if (!entry.startsWith(prefix, Qt::CaseInsensitive)) {
+            entries << entry;
+        }
+    }
+    entries << prefix + value.trimmed().toLower();
+    return entries.join(QLatin1Char(';'));
+}
+
+QString SliceController::codecProfiles() const { return m_codecProfiles; }
+void SliceController::setCodecProfiles(const QString &codecProfiles)
+{
+    const QString value = normalizedPerCodecValues(codecProfiles, &CSlice::codecProfilesForCodec);
+    if (m_codecProfiles == value) return;
+    m_codecProfiles = value;
+    Q_EMIT codecProfilesChanged();
+    notifyCommandChanged();
+}
+
+QString SliceController::codecProfileFor(const QString &codec) const
+{
+    return CSlice::resolvedCodecProfile(codec, perCodecValue(m_codecProfiles, codec));
+}
+
+void SliceController::setCodecProfileFor(const QString &codec, const QString &profile)
+{
+    if (codec.trimmed().isEmpty() || CSlice::codecProfilesForCodec(codec).isEmpty()) {
+        return;
+    }
+    setCodecProfiles(withPerCodecValue(m_codecProfiles, codec, profile));
+}
+
+QString SliceController::codecTileSizes() const { return m_codecTileSizes; }
+void SliceController::setCodecTileSizes(const QString &codecTileSizes)
+{
+    const QString value = normalizedPerCodecValues(codecTileSizes, &CSlice::tileSizesForCodec);
+    if (m_codecTileSizes == value) return;
+    m_codecTileSizes = value;
+    Q_EMIT codecTileSizesChanged();
+    notifyCommandChanged();
+}
+
+QString SliceController::codecTileSizeFor(const QString &codec) const
+{
+    return CSlice::resolvedTileSize(codec, perCodecValue(m_codecTileSizes, codec));
+}
+
+void SliceController::setCodecTileSizeFor(const QString &codec, const QString &tileSize)
+{
+    if (codec.trimmed().isEmpty() || CSlice::tileSizesForCodec(codec).isEmpty()) {
+        return;
+    }
+    setCodecTileSizes(withPerCodecValue(m_codecTileSizes, codec, tileSize));
+}
+
 bool SliceController::nvencHardwareFrames() const { return m_nvencHardwareFrames; }
 void SliceController::setNvencHardwareFrames(bool nvencHardwareFrames)
 {
@@ -2332,6 +2430,11 @@ QStringList SliceController::codecProfilesForCodec(const QString &codec) const
     return CSlice::codecProfilesForCodec(codec);
 }
 
+QStringList SliceController::tileSizesForCodec(const QString &codec) const
+{
+    return CSlice::tileSizesForCodec(codec);
+}
+
 QVariantList SliceController::bitDepthsForCodec(const QString &codec) const
 {
     QVariantList result;
@@ -2395,7 +2498,8 @@ SliceController::OutputEncoding SliceController::uiEncoding() const
     encoding.preset = preset();
     encoding.libxTune = m_libxTune;
     encoding.nvencTune = m_nvencTune;
-    encoding.codecProfile = CSlice::resolvedCodecProfile(m_codec, QString());
+    encoding.codecProfile = codecProfileFor(m_codec);
+    encoding.tileSize = codecTileSizeFor(m_codec);
     encoding.nvencHardwareFrames = m_nvencHardwareFrames;
     encoding.encodingBitDepth = CSlice::resolvedBitDepth(m_codec, m_encodingBitDepth);
     encoding.pixrate = m_pixrate;
@@ -2437,7 +2541,10 @@ SliceController::OutputEncoding SliceController::encodingForOutput(const QString
     if (profile->tune) {
         (nvenc ? encoding.nvencTune : encoding.libxTune) = *profile->tune;
     }
-    encoding.codecProfile = CSlice::resolvedCodecProfile(encoding.codec, profile->profile.value_or(QString()));
+    encoding.codecProfile = profile->profile ? CSlice::resolvedCodecProfile(encoding.codec, *profile->profile)
+                                             : codecProfileFor(encoding.codec);
+    encoding.tileSize = profile->tileSize ? CSlice::resolvedTileSize(encoding.codec, *profile->tileSize)
+                                          : codecTileSizeFor(encoding.codec);
     encoding.constantQuality = CSlice::qualityRangeForCodec(encoding.codec).clamp(profile->quality.value_or(nvenc ? m_cq : (crf ? m_crf : m_qscale)));
     encoding.pixrate = std::max(1, profile->pixrate.value_or(m_pixrate));
     encoding.encodingBitDepth = CSlice::resolvedBitDepth(encoding.codec, profile->bitDepth.value_or(m_encodingBitDepth));
@@ -2490,6 +2597,9 @@ void SliceController::appendEncodingArguments(QStringList &arguments, const Outp
     }
     if (!encoding.codecProfile.isEmpty()) {
         arguments << QStringLiteral("-codec-profile") << encoding.codecProfile;
+    }
+    if (!encoding.tileSize.isEmpty() && encoding.tileSize != QStringLiteral("auto")) {
+        arguments << QStringLiteral("-tile-size") << encoding.tileSize;
     }
     if (!encoding.parameterFile.isEmpty()) {
         arguments << QStringLiteral("-parameterFile") << cleanNativePath(encoding.parameterFile);
@@ -3349,6 +3459,8 @@ void SliceController::applyApplicationSettings()
     setSoftwarePreset(SliceSettings::softwarePreset());
     setNvencPreset(SliceSettings::nvencPreset());
     setLibxTune(SliceSettings::libxTune());
+    setCodecProfiles(SliceSettings::codecProfiles());
+    setCodecTileSizes(SliceSettings::codecTileSizes());
     setNvencTune(SliceSettings::nvencTune());
     setNvencHardwareFrames(SliceSettings::nvencHardwareFrames());
     setEncodingBitDepth(SliceSettings::encodingBitDepth());
@@ -3458,6 +3570,8 @@ void SliceController::applyPresetValues(const QVariantMap &values)
     if (values.contains(QStringLiteral("SoftwarePreset"))) setSoftwarePreset(values.value(QStringLiteral("SoftwarePreset")).toString());
     if (values.contains(QStringLiteral("NvencPreset"))) setNvencPreset(values.value(QStringLiteral("NvencPreset")).toString());
     if (values.contains(QStringLiteral("LibxTune"))) setLibxTune(values.value(QStringLiteral("LibxTune")).toString());
+    if (values.contains(QStringLiteral("CodecProfiles"))) setCodecProfiles(values.value(QStringLiteral("CodecProfiles")).toString());
+    if (values.contains(QStringLiteral("CodecTileSizes"))) setCodecTileSizes(values.value(QStringLiteral("CodecTileSizes")).toString());
     if (values.contains(QStringLiteral("NvencTune"))) setNvencTune(values.value(QStringLiteral("NvencTune")).toString());
     if (values.contains(QStringLiteral("NvencHardwareFrames"))) setNvencHardwareFrames(mapBool(values, QStringLiteral("NvencHardwareFrames"), m_nvencHardwareFrames));
     if (values.contains(QStringLiteral("EncodingBitDepth"))) setEncodingBitDepth(mapInt(values, QStringLiteral("EncodingBitDepth"), m_encodingBitDepth));
@@ -3511,6 +3625,8 @@ void SliceController::saveApplicationSettings()
     SliceSettings::setSoftwarePreset(m_softwarePreset);
     SliceSettings::setNvencPreset(m_nvencPreset);
     SliceSettings::setLibxTune(m_libxTune);
+    SliceSettings::setCodecProfiles(m_codecProfiles);
+    SliceSettings::setCodecTileSizes(m_codecTileSizes);
     SliceSettings::setNvencTune(m_nvencTune);
     SliceSettings::setNvencHardwareFrames(m_nvencHardwareFrames);
     SliceSettings::setEncodingBitDepth(m_encodingBitDepth);
@@ -4518,6 +4634,8 @@ void SliceController::notifyAllSettingsChanged()
     Q_EMIT nvencPresetChanged();
     Q_EMIT presetChanged();
     Q_EMIT libxTuneChanged();
+    Q_EMIT codecProfilesChanged();
+    Q_EMIT codecTileSizesChanged();
     Q_EMIT nvencTuneChanged();
     Q_EMIT nvencHardwareFramesChanged();
     Q_EMIT encodingBitDepthChanged();
@@ -4708,6 +4826,8 @@ void SliceController::processCJobMessage(const QString &message)
                 QString origSoftwarePreset = m_softwarePreset;
                 QString origNvencPreset = m_nvencPreset;
                 QString origLibxTune = m_libxTune;
+                QString origCodecProfiles = m_codecProfiles;
+                QString origCodecTileSizes = m_codecTileSizes;
                 QString origNvencTune = m_nvencTune;
                 bool origNvencHardwareFrames = m_nvencHardwareFrames;
                 int origEncodingBitDepth = m_encodingBitDepth;
@@ -4768,6 +4888,8 @@ void SliceController::processCJobMessage(const QString &message)
                 setSoftwarePreset(storedParams.softwarePreset);
                 setNvencPreset(storedParams.nvencPreset);
                 setLibxTune(storedParams.libxTune);
+                setCodecProfiles(storedParams.codecProfiles);
+                setCodecTileSizes(storedParams.codecTileSizes);
                 setNvencTune(storedParams.nvencTune);
                 setNvencHardwareFrames(storedParams.nvencHardwareFrames);
                 setEncodingBitDepth(storedParams.encodingBitDepth);
@@ -4804,7 +4926,7 @@ void SliceController::processCJobMessage(const QString &message)
                     origPlaneDistance, origPlaneHorizontal, origPlaneVertical,
                     origPlaneWidth, origPlaneHeight, origPlaneAspectRatio,
                     origCodec, origPreset, origSoftwarePreset, origNvencPreset,
-                    origLibxTune, origNvencTune, origNvencHardwareFrames,
+                    origLibxTune, origCodecProfiles, origCodecTileSizes, origNvencTune, origNvencHardwareFrames,
                     origEncodingBitDepth, origPixrate, origConstantQuality,
                     origCrf, origCq, origQscale,
                     origFrameRateNum, origFrameRateDen, origParameterFile,
@@ -4851,6 +4973,8 @@ void SliceController::processCJobMessage(const QString &message)
                     setSoftwarePreset(origSoftwarePreset);
                     setNvencPreset(origNvencPreset);
                     setLibxTune(origLibxTune);
+                    setCodecProfiles(origCodecProfiles);
+                    setCodecTileSizes(origCodecTileSizes);
                     setNvencTune(origNvencTune);
                     setNvencHardwareFrames(origNvencHardwareFrames);
                     setEncodingBitDepth(origEncodingBitDepth);
@@ -4976,6 +5100,8 @@ SliceController::JobInfo SliceController::captureCurrentJobSettings() const
     info.softwarePreset = m_softwarePreset;
     info.nvencPreset = m_nvencPreset;
     info.libxTune = m_libxTune;
+    info.codecProfiles = m_codecProfiles;
+    info.codecTileSizes = m_codecTileSizes;
     info.nvencTune = m_nvencTune;
     info.nvencHardwareFrames = m_nvencHardwareFrames;
     info.encodingBitDepth = m_encodingBitDepth;
@@ -5075,6 +5201,8 @@ void SliceController::applyJobSettings(const JobInfo &info)
     setSoftwarePreset(info.softwarePreset);
     setNvencPreset(info.nvencPreset);
     setLibxTune(info.libxTune);
+    setCodecProfiles(info.codecProfiles);
+    setCodecTileSizes(info.codecTileSizes);
     setNvencTune(info.nvencTune);
     setNvencHardwareFrames(info.nvencHardwareFrames);
     setEncodingBitDepth(info.encodingBitDepth);
@@ -5135,7 +5263,7 @@ QJsonObject SliceController::jobInfoToJson(const JobInfo &info)
         { QStringLiteral("outputEnabled"), outputEnabledArray },
         { QStringLiteral("codec"), info.codec }, { QStringLiteral("preset"), info.preset },
         { QStringLiteral("softwarePreset"), info.softwarePreset }, { QStringLiteral("nvencPreset"), info.nvencPreset },
-        { QStringLiteral("libxTune"), info.libxTune }, { QStringLiteral("nvencTune"), info.nvencTune },
+        { QStringLiteral("libxTune"), info.libxTune }, { QStringLiteral("codecProfiles"), info.codecProfiles }, { QStringLiteral("codecTileSizes"), info.codecTileSizes }, { QStringLiteral("nvencTune"), info.nvencTune },
         { QStringLiteral("nvencHardwareFrames"), info.nvencHardwareFrames },
         { QStringLiteral("encodingBitDepth"), info.encodingBitDepth }, { QStringLiteral("pixrate"), info.pixrate },
         { QStringLiteral("constantQuality"), info.constantQuality }, { QStringLiteral("crf"), info.crf },
@@ -5216,6 +5344,8 @@ bool SliceController::jobInfoFromJson(const QJsonObject &json, JobInfo *info, QS
     result.softwarePreset = settings.value(QStringLiteral("softwarePreset")).toString(result.softwarePreset);
     result.nvencPreset = settings.value(QStringLiteral("nvencPreset")).toString(result.nvencPreset);
     result.libxTune = settings.value(QStringLiteral("libxTune")).toString(result.libxTune);
+    result.codecProfiles = settings.value(QStringLiteral("codecProfiles")).toString(result.codecProfiles);
+    result.codecTileSizes = settings.value(QStringLiteral("codecTileSizes")).toString(result.codecTileSizes);
     result.nvencTune = settings.value(QStringLiteral("nvencTune")).toString(result.nvencTune);
     result.nvencHardwareFrames = settings.value(QStringLiteral("nvencHardwareFrames")).toBool();
     result.encodingBitDepth = settings.value(QStringLiteral("encodingBitDepth")).toInt(result.encodingBitDepth);
@@ -5570,6 +5700,8 @@ void SliceController::launchNextFromQueue()
     QString origSoftwarePreset = m_softwarePreset;
     QString origNvencPreset = m_nvencPreset;
     QString origLibxTune = m_libxTune;
+    QString origCodecProfiles = m_codecProfiles;
+    QString origCodecTileSizes = m_codecTileSizes;
     QString origNvencTune = m_nvencTune;
     bool origNvencHardwareFrames = m_nvencHardwareFrames;
     int origEncodingBitDepth = m_encodingBitDepth;
@@ -5630,6 +5762,8 @@ void SliceController::launchNextFromQueue()
     setSoftwarePreset(info.softwarePreset);
     setNvencPreset(info.nvencPreset);
     setLibxTune(info.libxTune);
+    setCodecProfiles(info.codecProfiles);
+    setCodecTileSizes(info.codecTileSizes);
     setNvencTune(info.nvencTune);
     setNvencHardwareFrames(info.nvencHardwareFrames);
     setEncodingBitDepth(info.encodingBitDepth);
@@ -5673,7 +5807,7 @@ void SliceController::launchNextFromQueue()
         origPlaneDistance, origPlaneHorizontal, origPlaneVertical,
         origPlaneWidth, origPlaneHeight, origPlaneAspectRatio,
         origCodec, origPreset, origSoftwarePreset, origNvencPreset,
-        origLibxTune, origNvencTune, origNvencHardwareFrames,
+        origLibxTune, origCodecProfiles, origCodecTileSizes, origNvencTune, origNvencHardwareFrames,
         origEncodingBitDepth, origPixrate, origConstantQuality,
         origCrf, origCq, origQscale,
         origFrameRateNum, origFrameRateDen, origParameterFile,
@@ -5720,6 +5854,8 @@ void SliceController::launchNextFromQueue()
         setSoftwarePreset(origSoftwarePreset);
         setNvencPreset(origNvencPreset);
         setLibxTune(origLibxTune);
+        setCodecProfiles(origCodecProfiles);
+        setCodecTileSizes(origCodecTileSizes);
         setNvencTune(origNvencTune);
         setNvencHardwareFrames(origNvencHardwareFrames);
         setEncodingBitDepth(origEncodingBitDepth);
@@ -5798,6 +5934,8 @@ void SliceController::launchJobAtQueueIndex(int index)
     QString origSoftwarePreset = m_softwarePreset;
     QString origNvencPreset = m_nvencPreset;
     QString origLibxTune = m_libxTune;
+    QString origCodecProfiles = m_codecProfiles;
+    QString origCodecTileSizes = m_codecTileSizes;
     QString origNvencTune = m_nvencTune;
     bool origNvencHardwareFrames = m_nvencHardwareFrames;
     int origEncodingBitDepth = m_encodingBitDepth;
@@ -5858,6 +5996,8 @@ void SliceController::launchJobAtQueueIndex(int index)
     setSoftwarePreset(info.softwarePreset);
     setNvencPreset(info.nvencPreset);
     setLibxTune(info.libxTune);
+    setCodecProfiles(info.codecProfiles);
+    setCodecTileSizes(info.codecTileSizes);
     setNvencTune(info.nvencTune);
     setNvencHardwareFrames(info.nvencHardwareFrames);
     setEncodingBitDepth(info.encodingBitDepth);
@@ -5901,7 +6041,7 @@ void SliceController::launchJobAtQueueIndex(int index)
         origPlaneDistance, origPlaneHorizontal, origPlaneVertical,
         origPlaneWidth, origPlaneHeight, origPlaneAspectRatio,
         origCodec, origPreset, origSoftwarePreset, origNvencPreset,
-        origLibxTune, origNvencTune, origNvencHardwareFrames,
+        origLibxTune, origCodecProfiles, origCodecTileSizes, origNvencTune, origNvencHardwareFrames,
         origEncodingBitDepth, origPixrate, origConstantQuality,
         origCrf, origCq, origQscale,
         origFrameRateNum, origFrameRateDen, origParameterFile,
@@ -5948,6 +6088,8 @@ void SliceController::launchJobAtQueueIndex(int index)
         setSoftwarePreset(origSoftwarePreset);
         setNvencPreset(origNvencPreset);
         setLibxTune(origLibxTune);
+        setCodecProfiles(origCodecProfiles);
+        setCodecTileSizes(origCodecTileSizes);
         setNvencTune(origNvencTune);
         setNvencHardwareFrames(origNvencHardwareFrames);
         setEncodingBitDepth(origEncodingBitDepth);

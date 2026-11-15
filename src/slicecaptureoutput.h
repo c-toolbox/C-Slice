@@ -38,6 +38,7 @@ public:
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
         std::string codecProfile;
+        std::string tileSize;
         std::filesystem::path parameterFile;
         int pixrate = 6;
         unsigned int maxEncoderThreads = 16;

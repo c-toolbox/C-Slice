@@ -127,6 +127,88 @@ std::string apvPresetName(std::string preset)
     return "medium";
 }
 
+// APV tile limits. The standard allows tiles of at least 256x128 pixels and at most
+// 20x20 tiles per frame. The patched FFmpeg (eriksunden/FFmpeg, release/9.1) decodes up
+// to 64x64 tiles, and its liboapv wrapper accepts liboapv's UNCONST profiles
+// (422-10-UNCONST, ...), which lift the tile limits for the software encoder.
+constexpr int apvMbSize = 16;
+constexpr int apvMinTileWidth = 256;
+constexpr int apvMinTileHeight = 128;
+constexpr int apvMaxTileGrid = 20;
+constexpr int apvMaxTileGridExtended = 64;
+
+int apvTileCount(int frameSize, int tileSize)
+{
+    return (frameSize + tileSize - 1) / tileSize;
+}
+
+// True when tiles of this size are outside the APV standard limits for the frame.
+bool apvTileSizeIsNonStandard(int width, int height, int tileWidth, int tileHeight)
+{
+    return tileWidth < apvMinTileWidth || tileHeight < apvMinTileHeight
+        || apvTileCount(width, tileWidth) > apvMaxTileGrid || apvTileCount(height, tileHeight) > apvMaxTileGrid;
+}
+
+// True when FFmpeg's liboapv wrapper accepts the UNCONST profiles (the patched FFmpeg);
+// an unpatched FFmpeg rejects them. Checked once by opening a small encoder.
+bool liboapvSupportsUnconst()
+{
+    static const bool supported = [] {
+        const AVCodec *codec = avcodec_find_encoder_by_name("liboapv");
+        if (!codec) {
+            return false;
+        }
+        AVCodecContext *context = avcodec_alloc_context3(codec);
+        if (!context) {
+            return false;
+        }
+        context->width = apvMinTileWidth;
+        context->height = apvMinTileHeight;
+        context->pix_fmt = AV_PIX_FMT_YUV422P10LE;
+        context->time_base = { 1, 25 };
+        context->framerate = { 25, 1 };
+        AVDictionary *options = nullptr;
+        av_dict_set(&options, "oapv-params", "profile=422-10-UNCONST:tile-w=64:tile-h=64", 0);
+        const bool opened = avcodec_open2(context, codec, &options) >= 0;
+        av_dict_free(&options);
+        avcodec_free_context(&context);
+        std::fprintf(stderr, "liboapv UNCONST profiles: %s\n", opened ? "supported" : "not supported (unpatched FFmpeg)");
+        return opened;
+    }();
+    return supported;
+}
+
+// The "auto" APV tile size in pixels for a frame size, chosen for fast decoding with
+// FFmpeg's Vulkan APV decoder. That decoder entropy-decodes each tile-component serially
+// in its own workgroup, so more (smaller) tiles decode faster: the smallest tile is the
+// frame divided by the tile grid in each direction.
+// - apv_vulkan: the 64x64 grid (an unpatched FFmpeg enlarges the tiles to its 20x20
+//   grid), up to 32x16 macroblocks and 256 macroblocks per tile.
+// - liboapv: the 64x64 grid with an UNCONST profile when supported, otherwise the
+//   standard limits (at least 256x128, at most 20x20 tiles).
+// Tiles are at least 64x48: smaller ones only grow the file (measured at 1920x1080).
+// Returns {0, 0} (the encoder chooses) when the smallest tile is too large for apv_vulkan.
+std::pair<int, int> apvAutoTileSize(int width, int height, bool vulkan, bool unconst)
+{
+    constexpr int minAutoTileMbsX = 4;
+    constexpr int minAutoTileMbsY = 3;
+    const int grid = vulkan || unconst ? apvMaxTileGridExtended : apvMaxTileGrid;
+    const int frameMbsX = apvTileCount(width, apvMbSize);
+    const int frameMbsY = apvTileCount(height, apvMbSize);
+    int tileMbsX = std::max(minAutoTileMbsX, apvTileCount(frameMbsX, grid));
+    int tileMbsY = std::max(minAutoTileMbsY, apvTileCount(frameMbsY, grid));
+    if (vulkan) {
+        if (tileMbsX > 32 || tileMbsY > 16 || tileMbsX * tileMbsY > 256) {
+            return { 0, 0 };
+        }
+    }
+    else if (!unconst) {
+        tileMbsX = std::max(tileMbsX, apvMinTileWidth / apvMbSize);
+        tileMbsY = std::max(tileMbsY, apvMinTileHeight / apvMbSize);
+    }
+    return { tileMbsX * apvMbSize, tileMbsY * apvMbSize };
+}
+
 // Valid quality range (CRF, CQ, QScale or QP) of the opened encoder. Matches
 // CSlice::qualityRangeForCodec, which the UI and encoding configs use.
 std::pair<int, int> qualityRangeForEncoder(AVCodecID codecId, const std::string &encoderName)
@@ -253,6 +335,11 @@ void SliceEncoder::setEncodingBitDepth(int bitDepth)
 void SliceEncoder::setCodecProfile(std::string profile)
 {
     m_codecProfile = std::move(profile);
+}
+
+void SliceEncoder::setTileSize(std::string tileSize)
+{
+    m_tileSize = std::move(tileSize);
 }
 
 void SliceEncoder::setParameterFile(std::filesystem::path filePath)
@@ -934,9 +1021,43 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         // wider qp range and has no preset or CPU thread options. The liboapv
         // software encoder has "preset" and a 0..63 qp range.
         const bool isVulkanApv = m_hardwareEncoderName == "apv_vulkan";
+
+        // Tile size "WxH" in pixels; both sides are multiples of the 16-pixel macroblock.
+        int tileWidth = 0;
+        int tileHeight = 0;
+        bool autoTileSize = m_tileSize.empty() || toLower(m_tileSize) == "auto";
+        if (!autoTileSize) {
+            if (std::sscanf(m_tileSize.c_str(), "%dx%d", &tileWidth, &tileHeight) != 2
+                || tileWidth <= 0 || tileHeight <= 0 || tileWidth % 16 != 0 || tileHeight % 16 != 0) {
+                std::fprintf(stderr, "Warning: invalid APV tile size '%s'; using auto\n", m_tileSize.c_str());
+                tileWidth = tileHeight = 0;
+                autoTileSize = true;
+            }
+        }
+        // Software APV needs an UNCONST profile for tiles outside the standard limits.
+        const bool unconstSupported = !isVulkanApv && liboapvSupportsUnconst();
+        if (!autoTileSize && !isVulkanApv && !unconstSupported
+            && apvTileSizeIsNonStandard(m_width, m_height, tileWidth, tileHeight)) {
+            std::fprintf(stderr, "Warning: APV tile size %dx%d needs an FFmpeg build whose liboapv encoder accepts UNCONST profiles; using auto\n",
+                tileWidth, tileHeight);
+            autoTileSize = true;
+        }
+        if (autoTileSize) {
+            const auto [autoWidth, autoHeight] = apvAutoTileSize(m_width, m_height, isVulkanApv, unconstSupported);
+            tileWidth = autoWidth;
+            tileHeight = autoHeight;
+        }
+        const bool unconst = !isVulkanApv && tileWidth > 0
+            && apvTileSizeIsNonStandard(m_width, m_height, tileWidth, tileHeight);
+
         if (isVulkanApv) {
             if (m_constantQuality >= 0) {
                 setCodecOption(codecOptions, "qp", toString(std::clamp(m_constantQuality, 0, 255)));
+            }
+            if (tileWidth > 0) {
+                // apv_vulkan takes the tile size in macroblocks.
+                setCodecOption(codecOptions, "tile_width", toString(tileWidth / 16));
+                setCodecOption(codecOptions, "tile_height", toString(tileHeight / 16));
             }
         }
         else {
@@ -945,6 +1066,27 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
                 setCodecOption(codecOptions, "qp", toString(std::clamp(m_constantQuality, 0, 63)));
             }
             setCodecOption(codecOptions, "threads", toString(static_cast<int>(numberOfThreads)));
+            if (tileWidth > 0) {
+                std::string params = std::format("tile-w={}:tile-h={}", tileWidth, tileHeight);
+                if (unconst) {
+                    const std::string profile = std::format("{}-{}-UNCONST", chroma444 ? "444" : "422", bits12 ? 12 : 10);
+                    params = std::format("profile={}:{}", profile, params);
+                    std::fprintf(stderr, "APV profile: %s (tiles outside the APV standard limits)\n", profile.c_str());
+                }
+                setCodecOption(codecOptions, "oapv-params", params);
+            }
+        }
+        if (tileWidth > 0) {
+            // The encoders enlarge tiles that would give more tiles per frame than they
+            // support (64x64 with the patched FFmpeg, otherwise 20x20).
+            std::fprintf(stderr, "APV tile size: %dx%d (%dx%d tiles)%s\n", tileWidth, tileHeight,
+                apvTileCount(m_width, tileWidth), apvTileCount(m_height, tileHeight), autoTileSize ? " (auto)" : "");
+            if (apvTileSizeIsNonStandard(m_width, m_height, tileWidth, tileHeight)) {
+                std::fprintf(stderr, "APV tiles are outside the APV standard limits; the output needs a decoder that supports them (the patched FFmpeg)\n");
+            }
+        }
+        else {
+            std::fprintf(stderr, "APV tile size: chosen by the encoder\n");
         }
     }
 #endif
