@@ -12,7 +12,7 @@ The dialog is split into pages. At the top, **Preset** loads or saves a named sn
 ## General
 
 - **SGCT configurations**: separate default SGCT files for mono/2D and stereo/3D output. Use production-specific configuration files here when most work targets the same venue.
-- **Startup folders**: the first left-input, right-input, and output folders. Empty values let C-Slice use standard system locations and the last-used dialog folders.
+- **Startup folders**: the first left-input, right-input, and output folders, and the [output path config](../workflow/basic-slice.md#output-path-configs) that sets per-output folders and file name suffixes. Empty values let C-Slice use standard system locations and the last-used dialog folders.
 - **Video input**: the video decoding mode and the frame rate tolerance for detecting standard input rates.
 - **After slicing**: open each finished slice in C-Opy.
 

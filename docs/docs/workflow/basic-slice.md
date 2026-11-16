@@ -20,7 +20,35 @@ This is the normal workflow for rendering a source into per-window outputs.
 1. Press **Verify** (image sequence input only).
 1. Press **Start**.
 
-Each selected output window is written into its own subfolder named after the SGCT window.
+Each selected output window is written into its own subfolder named after the SGCT window, unless an [output path config](#output-path-configs) sets another folder for it.
+
+## Output path configs
+
+By default every output is written to `<Directory>/<window>/<Base name>.<ext>`. An **output path config** sets, per SGCT window, the exact folder its files are stored in and a suffix added to the file name. Use it to put outputs on different drives, to put several outputs in one folder, or to give outputs different file names.
+
+An output path config is a JSON file, kept in `data/output-paths`:
+
+```json
+{
+  "version": 1,
+  "outputs": [
+    { "window": "GUI", "directory": "D:/Previews", "suffix": "_preview" },
+    { "windows": [ "Node1", "Node2" ], "directory": "nodes" }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `window` / `windows` | The SGCT window name, or a list of names that share the entry. |
+| `directory` | The exact folder the files are stored in. No folder named after the window is added, so include it yourself if you want one, for example `D:/Show/GUI`. A relative folder is relative to the output **Directory**; `"."` stores the files directly in it. Leave it out to keep `<Directory>/<window>`. |
+| `suffix` | Added to the base name before the file ending: `<Base name><suffix>.<ext>`. Image outputs then add the frame number: `<Base name><suffix>_000001.png`. It cannot contain `\ / : * ? " < > \|`. |
+
+Windows the file does not list keep the default path. Choose the file with **Output paths** in the **Output** panel (or **File > Choose Output Path Config…**). An arrow (↗) in the **Outputs** list marks the windows it sets; hover an output to see the file it is written to. A status message names any window in the file that the current SGCT config does not have.
+
+To build a file without editing JSON, open **File > Edit Output Path Config…** or click the edit button next to **Output paths**. The editor lists every window of the current SGCT config with a folder, a suffix and the resulting file. **Same folder for all…** sets one folder for every window and **Output names as suffixes** sets every suffix to `_<window>`. **Save** writes the file and makes it the active output path config.
+
+If two selected outputs would write the same file, the editor marks them and **Start** stops with a message. The startup default is set under **Tools > Preferences > General**.
 
 ## Short test render
 

@@ -46,6 +46,8 @@ set(CSLICE_SOURCE_FILES
     slicemedialoader.h
     slicenode.cpp
     slicenode.h
+    sliceoutputpathconfig.cpp
+    sliceoutputpathconfig.h
     slicerenderer.cpp
     slicerenderer.h
     slicevideoloader.cpp
@@ -92,6 +94,7 @@ set(CSLICE_QML_FILES
     qml/AudioMuxerDialog.qml
     qml/EncodingConfigDialog.qml
     qml/Main.qml
+    qml/OutputPathConfigDialog.qml
     qml/SettingsDialog.qml
 )
 

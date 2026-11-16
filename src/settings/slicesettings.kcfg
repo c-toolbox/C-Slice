@@ -113,6 +113,10 @@
       <label>Encoding config JSON that assigns encodings per SGCT window output. Empty uses the UI encoding for all outputs.</label>
       <default></default>
     </entry>
+    <entry name="OutputPathConfig" type="String">
+      <label>Output path config JSON that sets the folder and file name suffix per SGCT window output. Empty writes every output to its own folder in the output directory.</label>
+      <default></default>
+    </entry>
     <entry name="FirstLeftInputLocation" type="String">
       <label>Folder to open first for left/input image selection.</label>
       <default></default>

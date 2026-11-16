@@ -41,6 +41,10 @@ if(CSLICE_INSTALL_DEPENDENCIES)
         ]])
         install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/encodings" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)
         install(CODE [[
+            message("Copying Output Path Configs")
+        ]])
+        install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/output-paths" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)
+        install(CODE [[
             message("Copying C-Opy Clusters")
         ]])
         install(DIRECTORY "${PROJECT_SOURCE_DIR}/data/copy" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/data" OPTIONAL)

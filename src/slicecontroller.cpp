@@ -103,7 +103,7 @@ QString configuredSlicePath(QString path, const QString &fallbackRelativePath)
         relativePath.remove(0, QStringLiteral("data/").size());
     }
     if (relativePath.startsWith(QStringLiteral("configs/")) || relativePath.startsWith(QStringLiteral("parameters/")) ||
-        relativePath.startsWith(QStringLiteral("encodings/"))) {
+        relativePath.startsWith(QStringLiteral("encodings/")) || relativePath.startsWith(QStringLiteral("output-paths/"))) {
         return defaultSliceDataPath(relativePath);
     }
 
@@ -470,7 +470,7 @@ bool writeSettingsFile(const QString &path, const QVariantMap &values)
         QStringLiteral("ImageBufferingThreadCount"), QStringLiteral("CaptureGpuSlots"), QStringLiteral("ImageErrorBehavior"), QStringLiteral("Codec"),
         QStringLiteral("FrameRateNum"), QStringLiteral("FrameRateDen"), QStringLiteral("SoftwarePreset"), QStringLiteral("NvencPreset"), QStringLiteral("LibxTune"), QStringLiteral("CodecProfiles"), QStringLiteral("CodecTileWidths"), QStringLiteral("NvencTune"), QStringLiteral("NvencHardwareFrames"),
         QStringLiteral("EncodingBitDepth"), QStringLiteral("CRF"), QStringLiteral("CQ"), QStringLiteral("QScale"),
-        QStringLiteral("ParamFile"), QStringLiteral("EncodingConfig"), QStringLiteral("FirstLeftInputLocation"),
+        QStringLiteral("ParamFile"), QStringLiteral("EncodingConfig"), QStringLiteral("OutputPathConfig"), QStringLiteral("FirstLeftInputLocation"),
         QStringLiteral("FirstRightInputLocation"), QStringLiteral("FirstOutputDirectoryLocation"), QStringLiteral("PreferMatroska"),
         QStringLiteral("UseOnlyIframes"), QStringLiteral("GopSizeSeconds")
     };
@@ -512,6 +512,7 @@ void applySystemSettingsFile()
     if (values.contains(QStringLiteral("FrameRateNum"))) SliceSettings::setFrameRateNum(mapInt(values, QStringLiteral("FrameRateNum"), SliceSettings::frameRateNum()));
     if (values.contains(QStringLiteral("FrameRateDen"))) SliceSettings::setFrameRateDen(mapInt(values, QStringLiteral("FrameRateDen"), SliceSettings::frameRateDen()));
     if (values.contains(QStringLiteral("EncodingConfig"))) SliceSettings::setEncodingConfig(values.value(QStringLiteral("EncodingConfig")).toString());
+    if (values.contains(QStringLiteral("OutputPathConfig"))) SliceSettings::setOutputPathConfig(values.value(QStringLiteral("OutputPathConfig")).toString());
     if (values.contains(QStringLiteral("FirstLeftInputLocation"))) SliceSettings::setFirstLeftInputLocation(values.value(QStringLiteral("FirstLeftInputLocation")).toString());
     if (values.contains(QStringLiteral("FirstRightInputLocation"))) SliceSettings::setFirstRightInputLocation(values.value(QStringLiteral("FirstRightInputLocation")).toString());
     if (values.contains(QStringLiteral("FirstOutputDirectoryLocation"))) SliceSettings::setFirstOutputDirectoryLocation(values.value(QStringLiteral("FirstOutputDirectoryLocation")).toString());
@@ -1763,6 +1764,7 @@ QVariantList SliceController::outputs() const
         const OutputEncoding encoding = encodingForOutput(outputIdentifier(i));
         output.insert(QStringLiteral("encodingProfile"), encoding.profileName);
         output.insert(QStringLiteral("codec"), encoding.codec);
+        output.insert(QStringLiteral("customPath"), m_outputPathConfigData.entryForWindow(outputIdentifier(i)) != nullptr);
         result << output;
     }
     return result;
@@ -3098,12 +3100,13 @@ QJsonObject SliceController::buildCopyManifest() const
         }
         const QString identifier = outputIdentifier(i);
         const OutputEncoding encoding = encodingForOutput(identifier);
+        const QString baseName = QFileInfo(outputFilePathFor(identifier)).completeBaseName();
         const QString filePattern = isMovieCodecName(encoding.codec)
-            ? QString(m_outputName + encoding.containerSuffix)
-            : QString(m_outputName + QStringLiteral("_*") + encoding.containerSuffix);
+            ? QString(baseName + encoding.containerSuffix)
+            : QString(baseName + QStringLiteral("_*") + encoding.containerSuffix);
         outputs.append(QJsonObject {
             { QStringLiteral("identifier"), identifier },
-            { QStringLiteral("sourceDirectory"), cleanNativePath(outputRoot.filePath(identifier)) },
+            { QStringLiteral("sourceDirectory"), cleanNativePath(outputDirectoryFor(identifier)) },
             { QStringLiteral("filePattern"), filePattern },
         });
     }
@@ -3242,14 +3245,12 @@ QStringList SliceController::buildArguments(bool verifyOnly) const
                   << QString::number(m_planeAspectRatio);
     }
 
-    const QDir outputRoot(absolutePathFromWorkingDirectory(m_outputDirectory));
     for (int i = 0; i < m_outputCount; ++i) {
         if (!outputEnabled(i)) {
             continue;
         }
         const QString identifier = outputIdentifier(i);
-        const QString outputFile = outputRoot.filePath(identifier + QLatin1Char('/') + m_outputName + encodingForOutput(identifier).containerSuffix);
-        arguments << QStringLiteral("-out") << identifier << cleanNativePath(outputFile);
+        arguments << QStringLiteral("-out") << identifier << cleanNativePath(outputFilePathFor(identifier));
     }
 
     if (!m_runWithoutEncoding) {
@@ -3505,13 +3506,33 @@ void SliceController::launchSlice()
         appendLog(QStringLiteral("Failed to create output directory: %1").arg(m_outputDirectory));
         return;
     }
+    // An output path config can put several outputs in one folder; their files must differ.
+    QHash<QString, QString> outputFiles;
     for (int i = 0; i < m_outputCount; ++i) {
         if (!outputEnabled(i)) {
             continue;
         }
         const QString identifier = outputIdentifier(i);
-        if (!outputRoot.mkpath(identifier)) {
-            appendLog(QStringLiteral("Failed to create output directory for window %1.").arg(identifier));
+#ifdef Q_OS_WIN
+        const QString key = QDir::cleanPath(outputFilePathFor(identifier)).toLower();
+#else
+        const QString key = QDir::cleanPath(outputFilePathFor(identifier));
+#endif
+        if (outputFiles.contains(key)) {
+            appendLog(QStringLiteral("Outputs %1 and %2 would write the same file: %3. Give them different folders or suffixes in the output path config.")
+                .arg(outputFiles.value(key), identifier, cleanNativePath(outputFilePathFor(identifier))));
+            return;
+        }
+        outputFiles.insert(key, identifier);
+    }
+    for (int i = 0; i < m_outputCount; ++i) {
+        if (!outputEnabled(i)) {
+            continue;
+        }
+        const QString identifier = outputIdentifier(i);
+        const QString directory = outputDirectoryFor(identifier);
+        if (!QDir().mkpath(directory)) {
+            appendLog(QStringLiteral("Failed to create output directory for window %1: %2").arg(identifier, cleanNativePath(directory)));
             return;
         }
     }
@@ -3660,6 +3681,7 @@ void SliceController::applyApplicationSettings()
     setFrameRateNum(SliceSettings::frameRateNum());
     setFrameRateDen(SliceSettings::frameRateDen());
     setEncodingConfig(SliceSettings::encodingConfig().isEmpty() ? QString() : configuredSlicePath(SliceSettings::encodingConfig(), QStringLiteral("encodings")));
+    setOutputPathConfig(SliceSettings::outputPathConfig().isEmpty() ? QString() : configuredSlicePath(SliceSettings::outputPathConfig(), QStringLiteral("output-paths")));
     setPreferNtscOutputFrameRates(SliceSettings::preferNtscOutputFrameRates());
     setPreferMatroska(SliceSettings::preferMatroska());
     reloadCodecStartupSettings();
@@ -3776,6 +3798,10 @@ void SliceController::applyPresetValues(const QVariantMap &values)
         const QString encodingConfig = values.value(QStringLiteral("EncodingConfig")).toString();
         setEncodingConfig(encodingConfig.trimmed().isEmpty() ? QString() : configuredSlicePath(encodingConfig, QStringLiteral("encodings")));
     }
+    if (values.contains(QStringLiteral("OutputPathConfig"))) {
+        const QString outputPathConfig = values.value(QStringLiteral("OutputPathConfig")).toString();
+        setOutputPathConfig(outputPathConfig.trimmed().isEmpty() ? QString() : configuredSlicePath(outputPathConfig, QStringLiteral("output-paths")));
+    }
     if (values.contains(QStringLiteral("PreferNtscOutputFrameRates"))) setPreferNtscOutputFrameRates(mapBool(values, QStringLiteral("PreferNtscOutputFrameRates"), m_preferNtscOutputFrameRates));
     if (values.contains(QStringLiteral("PreferMatroska"))) setPreferMatroska(mapBool(values, QStringLiteral("PreferMatroska"), m_preferMatroska));
     if (values.contains(QStringLiteral("UseOnlyIframes"))) setUseOnlyIframes(mapBool(values, QStringLiteral("UseOnlyIframes"), m_useOnlyIframes));
@@ -3816,6 +3842,7 @@ void SliceController::saveApplicationSettings()
     SliceSettings::setFrameRateNum(m_frameRateNum);
     SliceSettings::setFrameRateDen(m_frameRateDen);
     SliceSettings::setEncodingConfig(m_encodingConfig);
+    SliceSettings::setOutputPathConfig(m_outputPathConfig);
     if (!m_leftInput.isEmpty()) {
         SliceSettings::setFirstLeftInputLocation(parentDirectoryForFile(m_leftInput));
     }
@@ -3864,6 +3891,163 @@ void SliceController::setAllOutputsEnabled(bool enabled)
     }
     Q_EMIT outputsChanged();
     notifyCommandChanged();
+}
+
+QString SliceController::resolvedOutputDirectory(const QString &identifier, const QString &directory) const
+{
+    const QDir outputRoot(absolutePathFromWorkingDirectory(m_outputDirectory));
+    const QString trimmed = QDir::fromNativeSeparators(directory.trimmed());
+    if (trimmed.isEmpty()) {
+        return QDir::cleanPath(outputRoot.filePath(identifier));
+    }
+    // The configured folder is used as is; relative folders are relative to the output directory.
+    return QDir::cleanPath(QDir::isAbsolutePath(trimmed) ? trimmed : outputRoot.filePath(trimmed));
+}
+
+QString SliceController::outputDirectoryFor(const QString &identifier) const
+{
+    const CSlice::OutputPathEntry *entry = m_outputPathConfigData.entryForWindow(identifier);
+    return resolvedOutputDirectory(identifier, entry ? entry->directory : QString());
+}
+
+QString SliceController::outputFilePathFor(const QString &identifier) const
+{
+    const CSlice::OutputPathEntry *entry = m_outputPathConfigData.entryForWindow(identifier);
+    const QString suffix = entry ? entry->suffix : QString();
+    return QDir(outputDirectoryFor(identifier)).filePath(m_outputName + suffix + encodingForOutput(identifier).containerSuffix);
+}
+
+QString SliceController::previewOutputFilePath(const QString &identifier, const QString &directory, const QString &suffix) const
+{
+    return cleanNativePath(QDir(resolvedOutputDirectory(identifier, directory))
+        .filePath(m_outputName + suffix + encodingForOutput(identifier).containerSuffix));
+}
+
+QString SliceController::outputFilePathAt(int index) const
+{
+    if (index < 0 || index >= m_outputCount) {
+        return QString();
+    }
+    return cleanNativePath(outputFilePathFor(outputIdentifier(index)));
+}
+
+bool SliceController::isValidOutputSuffix(const QString &suffix) const
+{
+    return CSlice::OutputPathConfig::isValidSuffix(suffix);
+}
+
+QString SliceController::outputPathConfig() const { return m_outputPathConfig; }
+void SliceController::setOutputPathConfig(const QString &outputPathConfig)
+{
+    const QString value = relativePathIfInWorkingDirectory(normalizedPath(outputPathConfig));
+    if (m_outputPathConfig == value) return;
+    m_outputPathConfig = value;
+    reloadOutputPathConfig();
+}
+
+void SliceController::reloadOutputPathConfig()
+{
+    m_outputPathConfigData = CSlice::OutputPathConfig();
+    if (!m_outputPathConfig.isEmpty()) {
+        const QString path = outputPathConfigPath();
+        m_outputPathConfigData = CSlice::OutputPathConfig::load(path);
+        for (const QString &error : m_outputPathConfigData.errors()) {
+            appendLog(error);
+        }
+        if (m_outputPathConfigData.isValid()) {
+            appendLog(QStringLiteral("Loaded output path config with %1 output(s): %2")
+                .arg(m_outputPathConfigData.mappedWindows().size())
+                .arg(path));
+        }
+    }
+    Q_EMIT outputPathConfigChanged();
+    Q_EMIT outputsChanged();
+    notifyCommandChanged();
+}
+
+QString SliceController::outputPathConfigStatus() const
+{
+    if (m_outputPathConfig.isEmpty()) {
+        return QString();
+    }
+    if (!m_outputPathConfigData.isValid()) {
+        return QStringLiteral("Could not load output path config. All outputs are written to <directory>/<output>.");
+    }
+    int matched = 0;
+    for (int i = 0; i < m_outputCount; ++i) {
+        if (m_outputPathConfigData.entryForWindow(outputIdentifier(i))) {
+            ++matched;
+        }
+    }
+    QStringList unknownWindows;
+    for (const QString &window : m_outputPathConfigData.mappedWindows()) {
+        if (!m_outputNames.contains(window)) {
+            unknownWindows << window;
+        }
+    }
+    unknownWindows.sort();
+
+    QString status = matched == 0
+        ? QStringLiteral("No SGCT window in the current config matches the output path config.")
+        : QStringLiteral("Output paths set for %1 of %2 output(s); hover an output to see its file.").arg(matched).arg(m_outputCount);
+    if (!unknownWindows.isEmpty()) {
+        status += QStringLiteral(" Not in SGCT config: %1.").arg(unknownWindows.join(QStringLiteral(", ")));
+    }
+    return status;
+}
+
+QString SliceController::outputPathConfigPath() const
+{
+    return m_outputPathConfig.isEmpty() ? QString() : cleanNativePath(configuredSlicePath(m_outputPathConfig, QStringLiteral("output-paths")));
+}
+
+QString SliceController::outputPathConfigDialogFolder() const
+{
+    if (!m_outputPathConfig.isEmpty()) {
+        const QFileInfo info(outputPathConfigPath());
+        if (info.isAbsolute() && QDir(info.absolutePath()).exists()) {
+            return QDir::toNativeSeparators(info.absolutePath());
+        }
+    }
+    return defaultSliceDataPath(QStringLiteral("output-paths"));
+}
+
+QVariantMap SliceController::loadOutputPathConfigDocument(const QString &path) const
+{
+    const QString filePath = path.trimmed().isEmpty() ? outputPathConfigPath() : path;
+    if (filePath.isEmpty()) {
+        return {};
+    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    return document.isObject() ? document.object().toVariantMap() : QVariantMap();
+}
+
+QString SliceController::saveOutputPathConfigDocument(const QString &path, const QVariantMap &document)
+{
+    const QString filePath = normalizedPath(path);
+    if (filePath.isEmpty()) {
+        return QStringLiteral("No file name given.");
+    }
+    QDir().mkpath(QFileInfo(filePath).absolutePath());
+
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly) ||
+        file.write(QJsonDocument(QJsonObject::fromVariantMap(document)).toJson(QJsonDocument::Indented)) < 0 ||
+        !file.commit()) {
+        const QString error = QStringLiteral("Failed to save output path config: %1").arg(cleanNativePath(filePath));
+        appendLog(error);
+        return error;
+    }
+    appendLog(QStringLiteral("Saved output path config: %1").arg(cleanNativePath(filePath)));
+
+    m_outputPathConfig = relativePathIfInWorkingDirectory(filePath);
+    // Reload even when the path is unchanged, since the file contents changed.
+    reloadOutputPathConfig();
+    return QString();
 }
 
 void SliceController::appendLog(const QString &line)
@@ -4831,6 +5015,7 @@ void SliceController::notifyAllSettingsChanged()
     Q_EMIT gopSizeSecondsChanged();
     Q_EMIT parameterFileChanged();
     Q_EMIT encodingConfigChanged();
+    Q_EMIT outputPathConfigChanged();
     Q_EMIT outputContainerSuffixChanged();
     Q_EMIT outputContainerSuffixesChanged();
     Q_EMIT leftInputDialogLocationChanged();
@@ -5296,6 +5481,7 @@ SliceController::JobInfo SliceController::captureCurrentJobSettings() const
     info.inputFrameRateDen = m_inputFrameRateDen;
     info.parameterFile = m_parameterFile;
     info.encodingConfig = m_encodingConfig;
+    info.outputPathConfig = m_outputPathConfig;
     info.useOnlyIframes = m_useOnlyIframes;
     info.gopSizeSeconds = m_gopSizeSeconds;
     info.preferNtscOutputFrameRates = m_preferNtscOutputFrameRates;
@@ -5396,6 +5582,7 @@ void SliceController::applyJobSettings(const JobInfo &info)
     setInputFrameRateDen(info.inputFrameRateDen);
     setParameterFile(info.parameterFile);
     setEncodingConfig(info.encodingConfig);
+    setOutputPathConfig(info.outputPathConfig);
     setUseOnlyIframes(info.useOnlyIframes);
     setGopSizeSeconds(info.gopSizeSeconds);
     setPreferNtscOutputFrameRates(info.preferNtscOutputFrameRates);
@@ -5451,6 +5638,7 @@ QJsonObject SliceController::jobInfoToJson(const JobInfo &info)
         { QStringLiteral("inputFrameRateNum"), info.inputFrameRateNum }, { QStringLiteral("inputFrameRateDen"), info.inputFrameRateDen },
         { QStringLiteral("parameterFile"), info.parameterFile },
         { QStringLiteral("encodingConfig"), info.encodingConfig },
+        { QStringLiteral("outputPathConfig"), info.outputPathConfig },
         { QStringLiteral("useOnlyIframes"), info.useOnlyIframes }, { QStringLiteral("gopSizeSeconds"), info.gopSizeSeconds },
         { QStringLiteral("preferNtscOutputFrameRates"), info.preferNtscOutputFrameRates },
         { QStringLiteral("preferMatroska"), info.preferMatroska },
@@ -5591,6 +5779,7 @@ bool SliceController::jobInfoFromJson(const QJsonObject &json, JobInfo *info, QS
     // Parameter file
     result.parameterFile = settings.value(QStringLiteral("parameterFile")).toString();
     result.encodingConfig = settings.value(QStringLiteral("encodingConfig")).toString();
+    result.outputPathConfig = settings.value(QStringLiteral("outputPathConfig")).toString();
     
     if (result.jobName.isEmpty()) result.jobName = result.outputName.isEmpty() ? result.jobId : result.outputName;
     *info = result; return true;

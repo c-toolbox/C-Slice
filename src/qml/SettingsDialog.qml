@@ -162,6 +162,7 @@ Dialog {
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.preferNtscOutputFrameRates
         preferMatroskaCheck.checked = SliceSettings.preferMatroska
         encodingConfigRow.text = SliceSettings.encodingConfig
+        outputPathConfigRow.text = SliceSettings.outputPathConfig
 
         encoderThreadsSpin.value = SliceSettings.maxEncoderThreads
         captureGpuSlotsSpin.value = SliceSettings.captureGpuSlots
@@ -206,6 +207,7 @@ Dialog {
         SliceSettings.preferNtscOutputFrameRates = preferNtscOutputFrameRatesCheck.checked
         SliceSettings.preferMatroska = preferMatroskaCheck.checked
         SliceSettings.encodingConfig = encodingConfigRow.text
+        SliceSettings.outputPathConfig = outputPathConfigRow.text
 
         SliceSettings.maxEncoderThreads = encoderThreadsSpin.value
         SliceSettings.captureGpuSlots = captureGpuSlotsSpin.value
@@ -246,6 +248,7 @@ Dialog {
         preferNtscOutputFrameRatesCheck.checked = SliceSettings.defaultPreferNtscOutputFrameRatesValue
         preferMatroskaCheck.checked = SliceSettings.defaultPreferMatroskaValue
         encodingConfigRow.text = ""
+        outputPathConfigRow.text = ""
 
         encoderThreadsSpin.value = SliceSettings.defaultMaxEncoderThreadsValue
         captureGpuSlotsSpin.value = SliceSettings.defaultCaptureGpuSlotsValue
@@ -286,6 +289,7 @@ Dialog {
         frameRateDenSpin.value = root.controller.frameRateDen
         frameRatePresetCombo.currentIndex = frameRatePresetIndex(frameRateNumSpin.value, frameRateDenSpin.value)
         encodingConfigRow.text = root.controller.encodingConfig
+        outputPathConfigRow.text = root.controller.outputPathConfig
         preferNtscOutputFrameRatesCheck.checked = root.controller.preferNtscOutputFrameRates
         preferMatroskaCheck.checked = root.controller.preferMatroska
         encoderThreadsSpin.value = root.controller.maxEncoderThreads
@@ -348,6 +352,7 @@ Dialog {
             "FrameRateNum": frameRateNumSpin.value,
             "FrameRateDen": frameRateDenSpin.value,
             "EncodingConfig": encodingConfigRow.text,
+            "OutputPathConfig": outputPathConfigRow.text,
             "PreferNtscOutputFrameRates": preferNtscOutputFrameRatesCheck.checked,
             "PreferMatroska": preferMatroskaCheck.checked,
             "MaxEncoderThreads": encoderThreadsSpin.value,
@@ -407,6 +412,7 @@ Dialog {
         if (values.FrameRateDen !== undefined) frameRateDenSpin.value = Number(values.FrameRateDen)
         if (values.FrameRate !== undefined || values.FrameRateNum !== undefined || values.FrameRateDen !== undefined) frameRatePresetCombo.currentIndex = frameRatePresetIndex(frameRateNumSpin.value, frameRateDenSpin.value)
         if (values.EncodingConfig !== undefined) encodingConfigRow.text = values.EncodingConfig
+        if (values.OutputPathConfig !== undefined) outputPathConfigRow.text = values.OutputPathConfig
         if (values.PreferNtscOutputFrameRates !== undefined) preferNtscOutputFrameRatesCheck.checked = values.PreferNtscOutputFrameRates === true || values.PreferNtscOutputFrameRates === "true" || values.PreferNtscOutputFrameRates === "1"
         if (values.PreferMatroska !== undefined) preferMatroskaCheck.checked = values.PreferMatroska === true || values.PreferMatroska === "true" || values.PreferMatroska === "1"
         if (values.MaxEncoderThreads !== undefined) encoderThreadsSpin.value = Number(values.MaxEncoderThreads)
@@ -498,6 +504,14 @@ Dialog {
         currentFolder: app.pathToUrl(app.sliceDataPath("encodings"))
         nameFilters: [ qsTr("Encoding configs (*.json)"), qsTr("All files (*)") ]
         onAccepted: encodingConfigRow.text = app.urlToPath(selectedFile)
+    }
+    FileDialog {
+        id: outputPathConfigDialog
+        parentWindow: root.Window.window
+        title: qsTr("Choose output path config")
+        currentFolder: app.pathToUrl(app.sliceDataPath("output-paths"))
+        nameFilters: [ qsTr("Output path configs (*.json)"), qsTr("All files (*)") ]
+        onAccepted: outputPathConfigRow.text = app.urlToPath(selectedFile)
     }
     FolderDialog {
         id: firstLeftInputLocationDialog
@@ -633,6 +647,16 @@ Dialog {
                         buttonToolTip: qsTr("Browse output folder…")
                         placeholderText: qsTr("Movies/C-Slice")
                         onBrowse: firstOutputDirectoryLocationDialog.open()
+                    }
+                    PathRow {
+                        id: outputPathConfigRow
+                        Kirigami.FormData.label: qsTr("Output path config:")
+                        placeholderText: qsTr("None (<output directory>/<output>)")
+                        buttonToolTip: qsTr("Browse output path configs…")
+                        onBrowse: outputPathConfigDialog.open()
+                    }
+                    HintLabel {
+                        text: qsTr("Sets the folder and file name suffix of SGCT window outputs.")
                     }
 
                     SectionHeading { Kirigami.FormData.label: qsTr("Video input") }

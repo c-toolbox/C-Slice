@@ -656,6 +656,8 @@ Kirigami.ApplicationWindow {
             MenuItem { text: isVideoInput() ? qsTr("Choose Left/Input Video…") : qsTr("Choose Left/Input Image(s)…"); icon.name: isVideoInput() ? "video-x-generic" : "insert-image"; enabled: !controller.sequenceIndexing; onTriggered: leftDialog.open() }
             MenuItem { text: isVideoInput() ? qsTr("Choose Right-Eye Video…") : qsTr("Choose Right-Eye Image(s)…"); icon.name: isVideoInput() ? "video-x-generic" : "insert-image"; enabled: controller.stereo && !controller.sequenceIndexing; onTriggered: rightDialog.open() }
             MenuItem { text: qsTr("Choose Output Directory…"); icon.name: "folder-open"; onTriggered: outputDialog.open() }
+            MenuItem { text: qsTr("Choose Output Path Config…"); icon.name: "document-open"; onTriggered: outputPathConfigDialog.open() }
+            MenuItem { text: qsTr("Edit Output Path Config…"); icon.name: "document-edit"; onTriggered: outputPathConfigEditor.open() }
             MenuItem { action: openOutputDirectoryAction }
             MenuSeparator {}
             MenuItem { text: qsTr("Save Job Queue…"); icon.name: "document-save"; enabled: !controller.running && !controller.internalQueueRunning && !controller.cjobEnabled && !controller.editingQueuedJob; onTriggered: saveQueueDialog.open() }
@@ -766,6 +768,29 @@ Kirigami.ApplicationWindow {
         currentFolder: app.pathToUrl(outputDirectoryField.text.length > 0 ? outputDirectoryField.text : controller.outputDirectoryDialogLocation)
         onAccepted: controller.outputDirectory = app.urlToPath(selectedFolder)
     }
+    Component {
+        id: outputPathConfigDialogComponent
+        FileDialog {
+            parentWindow: window
+            title: qsTr("Choose output path config")
+            currentFolder: app.pathToUrl(controller.outputPathConfigDialogFolder())
+            nameFilters: [ qsTr("Output path configs (*.json)"), qsTr("All files (*)") ]
+            onAccepted: controller.outputPathConfig = app.urlToPath(selectedFile)
+        }
+    }
+    Loader {
+        id: outputPathConfigDialog
+        active: false
+        sourceComponent: outputPathConfigDialogComponent
+
+        function open() {
+            active = false
+            active = true
+            if (item) {
+                item.open()
+            }
+        }
+    }
 
     SettingsDialog {
         id: settingsDialog
@@ -781,6 +806,11 @@ Kirigami.ApplicationWindow {
         id: encodingConfigEditor
         controller: window.controller
         helpers: window
+    }
+
+    OutputPathConfigDialog {
+        id: outputPathConfigEditor
+        controller: window.controller
     }
 
     Kirigami.ApplicationWindow {
@@ -1309,6 +1339,46 @@ Kirigami.ApplicationWindow {
                         TextField { text: controller.outputName; Layout.fillWidth: true; onTextEdited: controller.outputName = text }
                         Item { height: 1; width: 1 }
 
+                        FormLabel { text: qsTr("Output paths") }
+                        TextField {
+                            text: controller.outputPathConfig
+                            placeholderText: qsTr("None (<directory>/<output>)")
+                            Layout.fillWidth: true
+                            onEditingFinished: controller.outputPathConfig = text
+                            ToolTip.text: qsTr("JSON file that sets the folder and file name suffix of SGCT window outputs. Outputs it does not list are written to <directory>/<output>.")
+                            ToolTip.visible: hovered
+                        }
+                        RowLayout {
+                            spacing: 0
+                            BrowseButton { dialog: outputPathConfigDialog; icon.name: "document-open" }
+                            ToolButton {
+                                icon.name: "document-edit"
+                                icon.color: Kirigami.Theme.textColor
+                                onClicked: outputPathConfigEditor.open()
+                                ToolTip.text: qsTr("Create or edit output paths")
+                                ToolTip.visible: hovered
+                            }
+                            ToolButton {
+                                icon.name: "edit-clear"
+                                icon.color: Kirigami.Theme.textColor
+                                enabled: controller.outputPathConfig.length > 0
+                                onClicked: controller.outputPathConfig = ""
+                                ToolTip.text: qsTr("Write every output to <directory>/<output>")
+                                ToolTip.visible: hovered
+                            }
+                        }
+
+                        Kirigami.InlineMessage {
+                            Layout.fillWidth: true
+                            Layout.columnSpan: 3
+                            type: controller.outputPathConfigStatus.indexOf("Could not") >= 0 || controller.outputPathConfigStatus.indexOf("No SGCT window") >= 0
+                                ? Kirigami.MessageType.Warning
+                                : Kirigami.MessageType.Information
+                            visible: controller.outputPathConfigStatus.length > 0
+                            text: controller.outputPathConfigStatus
+                            showCloseButton: false
+                        }
+
                         FormLabel { text: qsTr("SGCT config") }
                         TextField { id: configurationField; text: controller.configuration; Layout.fillWidth: true; onEditingFinished: controller.configuration = text }
                         BrowseButton { dialog: configDialog }
@@ -1388,10 +1458,14 @@ Kirigami.ApplicationWindow {
                                         CheckBox {
                                             Layout.fillWidth: true
                                             checked: modelData.enabled
-                                            text: modelData.encodingProfile.length > 0
+                                            text: (modelData.encodingProfile.length > 0
                                                 ? qsTr("%1  —  %2 (%3)").arg(modelData.name).arg(modelData.encodingProfile).arg(modelData.codec)
-                                                : modelData.name
+                                                : modelData.name) + (modelData.customPath ? qsTr("  ↗") : "")
                                             onToggled: controller.setOutputEnabled(modelData.index, checked)
+                                            // Asked on hover, since the file depends on many settings.
+                                            ToolTip.text: hovered ? qsTr("Writes to %1").arg(controller.outputFilePathAt(modelData.index)) : ""
+                                            ToolTip.visible: hovered
+                                            ToolTip.delay: Kirigami.Units.toolTipDelay
                                         }
                                     }
                                 }

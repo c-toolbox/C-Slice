@@ -24,6 +24,7 @@
 
 #include "slicecodecsettings.h"
 #include "sliceencodingconfig.h"
+#include "sliceoutputpathconfig.h"
 
 class SliceEstimateThread;
 class ImageSequenceIndexThread;
@@ -105,6 +106,8 @@ class SliceController : public QObject {
     Q_PROPERTY(QString parameterFile READ parameterFile WRITE setParameterFile NOTIFY parameterFileChanged)
     Q_PROPERTY(QString encodingConfig READ encodingConfig WRITE setEncodingConfig NOTIFY encodingConfigChanged)
     Q_PROPERTY(QString encodingConfigStatus READ encodingConfigStatus NOTIFY outputsChanged)
+    Q_PROPERTY(QString outputPathConfig READ outputPathConfig WRITE setOutputPathConfig NOTIFY outputPathConfigChanged)
+    Q_PROPERTY(QString outputPathConfigStatus READ outputPathConfigStatus NOTIFY outputsChanged)
     Q_PROPERTY(bool useOnlyIframes READ useOnlyIframes WRITE setUseOnlyIframes NOTIFY useOnlyIframesChanged)
     Q_PROPERTY(double gopSizeSeconds READ gopSizeSeconds WRITE setGopSizeSeconds NOTIFY gopSizeSecondsChanged)
     Q_PROPERTY(bool preferNtscOutputFrameRates READ preferNtscOutputFrameRates WRITE setPreferNtscOutputFrameRates NOTIFY preferNtscOutputFrameRatesChanged)
@@ -391,6 +394,23 @@ public:
     Q_INVOKABLE bool saveCodecStartupSettings(const QVariantMap &settings);
     Q_INVOKABLE QString saveEncodingConfigDocument(const QString &path, const QVariantMap &document);
 
+    // Output path config (data/output-paths): the folder and file name suffix of each SGCT
+    // window output. Windows it does not list use <output directory>/<window>.
+    QString outputPathConfig() const;
+    void setOutputPathConfig(const QString &outputPathConfig);
+    QString outputPathConfigStatus() const;
+    Q_INVOKABLE QString outputPathConfigPath() const;
+    Q_INVOKABLE QString outputPathConfigDialogFolder() const;
+    Q_INVOKABLE QVariantMap loadOutputPathConfigDocument(const QString &path) const;
+    // Saves an edited document, which then becomes the active output path config.
+    Q_INVOKABLE QString saveOutputPathConfigDocument(const QString &path, const QVariantMap &document);
+    // The file an output would be written to with the given directory and suffix (as in an
+    // output path config entry; an empty directory means the default folder).
+    Q_INVOKABLE QString previewOutputFilePath(const QString &identifier, const QString &directory, const QString &suffix) const;
+    Q_INVOKABLE bool isValidOutputSuffix(const QString &suffix) const;
+    // The file the output at index is written to (frame numbers of image outputs not included).
+    Q_INVOKABLE QString outputFilePathAt(int index) const;
+
     bool useOnlyIframes() const;
     void setUseOnlyIframes(bool useOnlyIframes);
     double gopSizeSeconds() const;
@@ -541,6 +561,7 @@ Q_SIGNALS:
     void inputFrameRateDenChanged();
     void parameterFileChanged();
     void encodingConfigChanged();
+    void outputPathConfigChanged();
     void preferNtscOutputFrameRatesChanged();
     void preferMatroskaChanged();
     void outputContainerSuffixChanged();
@@ -581,6 +602,12 @@ private:
     void setOutputCountAndNamesSilent(int count, const QStringList &names);
     bool outputEnabled(int index) const;
     QString outputIdentifier(int index) const;
+    // Absolute directory and file an output is written to, from the output path config
+    // entry of its window, otherwise <output directory>/<identifier>/<base name>.<ext>.
+    QString outputDirectoryFor(const QString &identifier) const;
+    QString outputFilePathFor(const QString &identifier) const;
+    QString resolvedOutputDirectory(const QString &identifier, const QString &directory) const;
+    void reloadOutputPathConfig();
     void setLeftInputDialogLocation(const QString &path, bool persist = true);
     void setRightInputDialogLocation(const QString &path, bool persist = true);
     void setOutputDirectoryDialogLocation(const QString &path, bool persist = true);
@@ -740,6 +767,8 @@ private:
     // Values of codecs picked earlier in this session, keyed by normalized codec name.
     QHash<QString, CSlice::CodecSettings> m_codecSessionSettings;
     QString m_encodingConfigStatus;
+    QString m_outputPathConfig;
+    CSlice::OutputPathConfig m_outputPathConfigData;
     bool m_preferNtscOutputFrameRates = false;
     bool m_preferMatroska = false;
     bool m_slicePaused = false;
@@ -860,6 +889,7 @@ public:
         int inputFrameRateDen = 1;
         QString parameterFile;
         QString encodingConfig;
+        QString outputPathConfig;
         bool useOnlyIframes = false;
         double gopSizeSeconds = 1.0;
         bool preferNtscOutputFrameRates = false;

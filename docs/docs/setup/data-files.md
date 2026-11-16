@@ -15,6 +15,7 @@ data/
   codecs/
   parameters/
   encodings/
+  output-paths/
   audio-channel-layouts.json
   color-schemes/
   images/
@@ -30,6 +31,7 @@ bin/
     codecs/
     parameters/
     encodings/
+    output-paths/
     audio-channel-layouts.json
     color-schemes/
 ```
@@ -61,6 +63,10 @@ bin/
 ## Encoding configs
 
 `data/encodings/*.json` contains optional encoding configs that assign different encodings to different SGCT windows, for example H.264 for the `GUI` window and Hap for `Node1`-`Node6`. See [Encoding outputs](../media/encoding-outputs.md#per-output-encoding).
+
+## Output path configs
+
+`data/output-paths/*.json` contains optional output path configs that set the folder and file name suffix of each SGCT window output. `example.json` shows the format. See [Output path configs](../workflow/basic-slice.md#output-path-configs).
 
 ## Audio channel layouts
 

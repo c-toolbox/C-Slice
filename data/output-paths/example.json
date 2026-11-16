@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "outputs": [
+    { "window": "GUI", "directory": "preview", "suffix": "_preview" },
+    { "windows": [ "Node1", "Node2" ], "directory": "nodes", "suffix": "" }
+  ]
+}
