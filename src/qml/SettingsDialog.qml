@@ -363,7 +363,7 @@ Dialog {
             values["NvencTune"] = root.controller.nvencTune
             values["NvencHardwareFrames"] = root.controller.nvencHardwareFrames
             values["CodecProfiles"] = root.controller.codecProfiles
-            values["CodecTileSizes"] = root.controller.codecTileSizes
+            values["CodecTileWidths"] = root.controller.codecTileWidths
             values["EncodingBitDepth"] = root.controller.encodingBitDepth
             values["CRF"] = root.controller.crf
             values["CQ"] = root.controller.cq
@@ -893,17 +893,17 @@ Dialog {
                         ToolTip.delay: Kirigami.Units.toolTipDelay
                     }
                     ComboBox {
-                        id: codecTileSizeCombo
-                        Kirigami.FormData.label: qsTr("Tile size:")
-                        visible: root.hasCodecField("tileSize")
-                        model: root.controller ? root.controller.tileSizesForCodec(root.editedCodec) : []
-                        onActivated: root.setCodecField("tileSize", currentText)
-                        ToolTip.text: qsTr("APV tile size in pixels. auto picks the tile size from the output resolution for the fastest decoding with the Vulkan GPU decoder.")
+                        id: codecTileWidthCombo
+                        Kirigami.FormData.label: qsTr("Tile width:")
+                        visible: root.hasCodecField("tileWidth")
+                        model: root.controller ? root.controller.tileWidthsForCodec(root.editedCodec) : []
+                        onActivated: root.setCodecField("tileWidth", currentText)
+                        ToolTip.text: qsTr("APV tile width in pixels; the tile height is chosen for each output resolution, splitting the frame height evenly with tiles close to square. auto picks the whole tile size for the fastest decoding with the Vulkan GPU decoder.")
                         ToolTip.visible: hovered
                         ToolTip.delay: Kirigami.Units.toolTipDelay
                     }
                     Label {
-                        visible: !root.hasCodecField("quality") && !codecBitDepthCombo.visible && !codecProfileCombo.visible && !codecTileSizeCombo.visible
+                        visible: !root.hasCodecField("quality") && !codecBitDepthCombo.visible && !codecProfileCombo.visible && !codecTileWidthCombo.visible
                         text: qsTr("No quality options")
                         opacity: 0.6
                     }
@@ -1028,8 +1028,8 @@ Dialog {
         if (values.profile !== undefined && root.controller) {
             codecProfileCombo.currentIndex = Math.max(0, root.controller.codecProfilesForCodec(codec).indexOf(values.profile))
         }
-        if (values.tileSize !== undefined && root.controller) {
-            codecTileSizeCombo.currentIndex = Math.max(0, root.controller.tileSizesForCodec(codec).indexOf(values.tileSize))
+        if (values.tileWidth !== undefined && root.controller) {
+            codecTileWidthCombo.currentIndex = Math.max(0, root.controller.tileWidthsForCodec(codec).indexOf(values.tileWidth))
         }
         if (values.gopSizeSeconds !== undefined) {
             codecGopSizeSpin.value = Math.round(values.gopSizeSeconds * 10)

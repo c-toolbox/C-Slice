@@ -40,7 +40,7 @@ bin/
 
 ## Codec settings
 
-`data/codecs/codec-settings.json` contains the startup encoding values of every codec: quality, preset, tune, profile, tile size, bit depth, GOP, and parameter file. **Preferences > Codecs** edits this file. A codec or value that is missing from the file uses the built-in default. Each entry can have a `notes` text that C-Slice shows on the Codecs page but does not otherwise use.
+`data/codecs/codec-settings.json` contains the startup encoding values of every codec: quality, preset, tune, profile, tile width, bit depth, GOP, and parameter file. **Preferences > Codecs** edits this file. A codec or value that is missing from the file uses the built-in default. Each entry can have a `notes` text that C-Slice shows on the Codecs page but does not otherwise use.
 
 ```json
 {
@@ -48,7 +48,7 @@ bin/
   "codecs": {
     "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
               "gopSizeSeconds": 1, "useOnlyIframes": false, "parameterFile": "" },
-    "APV":  { "preset": "medium", "quality": 32, "profile": "422", "tileSize": "auto",
+    "APV":  { "preset": "fast", "quality": 32, "profile": "422", "tileWidth": "auto",
               "bitDepth": 10, "parameterFile": "" }
   }
 }

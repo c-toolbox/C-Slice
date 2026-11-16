@@ -150,17 +150,18 @@ CodecSettings CodecSettingsStore::builtInDefaults(const QString &codec)
     else if (normalized == QStringLiteral("apv") || normalized == QStringLiteral("apv vulkan")) {
         if (normalized == QStringLiteral("apv")) {
             // The preset only changes encoding effort; the decoding cost is the same.
-            settings.preset = QStringLiteral("medium");
+            settings.preset = QStringLiteral("fast");
         }
         settings.profile = QStringLiteral("422");
         settings.bitDepth = 10;
-        settings.tileSize = QStringLiteral("auto");
+        settings.tileWidth = QStringLiteral("auto");
         settings.quality = 32;
         settings.notes = QStringLiteral(
             "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. "
             "422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible "
-            "gain for display output. auto tiles split each frame into as many tiles as the Vulkan decoder can work on "
-            "in parallel. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it "
+            "gain for display output. auto tiles give the largest output as many tiles as the APV standard allows "
+            "(at most 20x20 per frame), for parallel decoding by the Vulkan decoder. The fast preset keeps "
+            "software encoding quick; slower presets give slightly smaller files and decode the same. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it "
             "(e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work.");
     }
     else if (normalized == QStringLiteral("jpeg")) {
@@ -188,9 +189,9 @@ CodecSettings CodecSettingsStore::fromJson(const QString &codec, const QJsonObje
         readString(QStringLiteral("profile"), settings.profile);
         settings.profile = resolvedCodecProfile(codec, settings.profile);
     }
-    if (!tileSizesForCodec(codec).isEmpty()) {
-        readString(QStringLiteral("tileSize"), settings.tileSize);
-        settings.tileSize = resolvedTileSize(codec, settings.tileSize);
+    if (!tileWidthsForCodec(codec).isEmpty()) {
+        readString(QStringLiteral("tileWidth"), settings.tileWidth);
+        settings.tileWidth = resolvedTileWidth(codec, settings.tileWidth);
     }
     if (codecSettingsHasParameterFile(codec)) readString(QStringLiteral("parameterFile"), settings.parameterFile);
     readString(QStringLiteral("notes"), settings.notes);
@@ -226,8 +227,8 @@ QJsonObject CodecSettingsStore::toJson(const QString &codec, const CodecSettings
     if (!codecProfilesForCodec(codec).isEmpty()) {
         object.insert(QStringLiteral("profile"), resolvedCodecProfile(codec, settings.profile));
     }
-    if (!tileSizesForCodec(codec).isEmpty()) {
-        object.insert(QStringLiteral("tileSize"), resolvedTileSize(codec, settings.tileSize));
+    if (!tileWidthsForCodec(codec).isEmpty()) {
+        object.insert(QStringLiteral("tileWidth"), resolvedTileWidth(codec, settings.tileWidth));
     }
     if (!bitDepthsForCodec(codec).isEmpty()) {
         object.insert(QStringLiteral("bitDepth"), resolvedBitDepth(codec, settings.bitDepth > 0 ? settings.bitDepth : 10));

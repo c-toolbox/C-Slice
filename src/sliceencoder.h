@@ -56,8 +56,9 @@ public:
     // ProRes profile (proxy/lt/standard/hq/4444/4444xq), APV chroma format (422/444) or
     // HAP format (hap/hap_alpha/hap_q). Empty selects the codec's default.
     void setCodecProfile(std::string profile);
-    // APV tile size "WxH" in pixels; empty or "auto" lets the encoder choose.
-    void setTileSize(std::string tileSize);
+    // APV tile width in pixels; the tile height is chosen for the frame. Empty or "auto"
+    // chooses the whole tile size.
+    void setTileWidth(std::string tileWidth);
     void setParameterFile(std::filesystem::path filePath);
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
@@ -119,7 +120,7 @@ private:
     std::string m_libxTune = "fastdecode";
     std::string m_nvencTune = "hq";
     std::string m_codecProfile;
-    std::string m_tileSize;
+    std::string m_tileWidth;
     bool m_nvencHardwareFrames = false;
     bool m_usingNvencHardwareFrames = false;
     // True whenever frames are uploaded into m_encoderHardwareFramesContext
@@ -152,6 +153,35 @@ private:
     bool m_workerFrameDone = true;
     std::atomic_bool m_workerFatalError{false};
 };
+
+// The APV tile widths in pixels offered besides "auto", smallest first. vulkanEncoder is
+// true for apv_vulkan, false for liboapv.
+std::vector<int> apvTileWidthOptions(bool vulkanEncoder);
+
+// The "auto" APV tile width for a reference frame (the largest output that uses the codec):
+// the smallest of apvTileWidthOptions whose tiles keep that frame within the APV standard's
+// 20x20 tiles per frame, so it gets as many tiles as possible without going over. The tile
+// height is chosen for the frame as for a chosen width. When no option fits, the widest
+// one is used. Returns 0 (the encoder chooses) only for an empty reference size.
+int apvAutoTileWidth(int referenceWidth, int referenceHeight, bool vulkanEncoder);
+
+// The APV tile size the encoder uses for a frame. tileWidth is "auto" (or empty) or a tile
+// width in pixels; the tile height is chosen for the frame. vulkanEncoder is true for
+// apv_vulkan, false for liboapv. auto takes its width from the reference frame size when
+// it is given, otherwise from the frame. width and height are 0 when the encoder chooses
+// the tiles.
+struct ApvTileSize {
+    int width = 0;
+    int height = 0;
+    int columns = 0;
+    int rows = 0;
+    int requestedWidth = 0;      // the tile width asked for, 0 for auto
+    bool automatic = false;      // auto, or an invalid tile width
+    bool invalid = false;        // tileWidth was not auto or a multiple of 16 pixels
+    bool unconstProfile = false; // liboapv needs an UNCONST profile (outside the APV standard)
+};
+ApvTileSize apvTileSize(int frameWidth, int frameHeight, const std::string &tileWidth, bool vulkanEncoder,
+    int referenceWidth = 0, int referenceHeight = 0);
 
 AVCodecID codecIdFromName(std::string codecName);
 bool isMovieCodec(AVCodecID codec);

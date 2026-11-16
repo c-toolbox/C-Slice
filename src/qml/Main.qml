@@ -244,14 +244,14 @@ Kirigami.ApplicationWindow {
         return controller.codecProfiles !== undefined ? controller.codecProfileFor(codec) : ""
     }
 
-    // Tile sizes of the codec ("auto" first); empty when the codec has no tile setting.
-    function tileSizeModel(codec) {
-        return controller.tileSizesForCodec(codec)
+    // Tile widths of the codec ("auto" first); empty when the codec has no tile setting.
+    function tileWidthModel(codec) {
+        return controller.tileWidthsForCodec(codec)
     }
 
-    // Reading codecTileSizes makes bindings update when it changes.
-    function tileSizeValue(codec) {
-        return controller.codecTileSizes !== undefined ? controller.codecTileSizeFor(codec) : ""
+    // Reading codecTileWidths makes bindings update when it changes.
+    function tileWidthValue(codec) {
+        return controller.codecTileWidths !== undefined ? controller.codecTileWidthFor(codec) : ""
     }
 
     function profileLabel(codec) {
@@ -2139,19 +2139,39 @@ Kirigami.ApplicationWindow {
                             }
 
                             FormLabel {
-                                text: qsTr("Tile size")
-                                visible: tileSizeModel(controller.codec).length > 0
+                                text: qsTr("Tile width")
+                                visible: tileWidthModel(controller.codec).length > 0
                                 enabled: encodingActive
                             }
-                            ComboBox {
-                                visible: tileSizeModel(controller.codec).length > 0
+                            RowLayout {
+                                visible: tileWidthModel(controller.codec).length > 0
                                 enabled: encodingActive
-                                model: tileSizeModel(controller.codec)
-                                currentIndex: Math.max(0, model.indexOf(tileSizeValue(controller.codec)))
-                                onActivated: controller.setCodecTileSizeFor(controller.codec, currentText)
-                                ToolTip.text: qsTr("APV tile size in pixels. Tiles are encoded and decoded independently, so smaller tiles allow more parallel decoding at a small cost in compression. auto picks the tile size from the output resolution for the fastest decoding with the Vulkan GPU decoder. Tiles below 256x128, or more than 20x20 per frame, need the patched FFmpeg to encode and decode.")
-                                ToolTip.visible: hovered
-                                ToolTip.delay: Kirigami.Units.toolTipDelay
+                                spacing: Kirigami.Units.smallSpacing
+
+                                ComboBox {
+                                    model: tileWidthModel(controller.codec)
+                                    currentIndex: Math.max(0, model.indexOf(tileWidthValue(controller.codec)))
+                                    onActivated: controller.setCodecTileWidthFor(controller.codec, currentText)
+                                    ToolTip.text: qsTr("APV tile width in pixels. The tile height is chosen for the output resolution: it splits the frame height evenly, with tiles close to square. Tiles are encoded and decoded independently, so smaller tiles allow more parallel decoding at a small cost in compression. auto picks the smallest width that keeps the largest output within the 20x20 tiles per frame of the APV standard, and every output of the codec uses it. Tiles below 256x128, or more than 20x20 per frame, need the patched FFmpeg to encode and decode.")
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: Kirigami.Units.toolTipDelay
+                                }
+
+                                Label {
+                                    id: tileCountLabel
+                                    // Reading outputs, configuration and codecTileWidths re-evaluates this when they change.
+                                    readonly property var tiles: controller.outputs && controller.configuration !== undefined && controller.codecTileWidths !== undefined
+                                        ? controller.apvTilesForLargestOutput(controller.codec, tileWidthValue(controller.codec)) : ({})
+                                    readonly property bool hasTiles: tiles.columns !== undefined
+                                    visible: hasTiles
+                                    text: hasTiles ? qsTr("%1 × %2 tiles of %3×%4 at %5×%6").arg(tiles.columns).arg(tiles.rows).arg(tiles.width).arg(tiles.height).arg(tiles.outputWidth).arg(tiles.outputHeight) : ""
+                                    opacity: 0.7
+                                    ToolTip.text: hasTiles ? qsTr("Tiles of the largest selected output that encodes with %1: %2 (%3×%4). Each output gets its own tile height.")
+                                        .arg(controller.codec).arg(tiles.output).arg(tiles.outputWidth).arg(tiles.outputHeight) : ""
+                                    ToolTip.visible: tileCountHover.hovered
+                                    ToolTip.delay: Kirigami.Units.toolTipDelay
+                                    HoverHandler { id: tileCountHover }
+                                }
                             }
 
                             FormLabel {

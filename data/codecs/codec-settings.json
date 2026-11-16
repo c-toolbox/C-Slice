@@ -84,21 +84,21 @@
             "parameterFile": ""
         },
         "APV": {
-            "preset": "medium",
+            "preset": "fast",
             "quality": 32,
             "profile": "422",
-            "tileSize": "auto",
+            "tileWidth": "auto",
             "bitDepth": 10,
             "parameterFile": "",
-            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles split each frame into as many tiles as the Vulkan decoder can work on in parallel. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
+            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles give the largest output as many tiles as the APV standard allows (at most 20x20 per frame), for parallel decoding by the Vulkan decoder. The fast preset keeps software encoding quick; slower presets give slightly smaller files and decode the same. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
         },
         "APV Vulkan": {
             "quality": 32,
             "profile": "422",
-            "tileSize": "auto",
+            "tileWidth": "auto",
             "bitDepth": 10,
             "parameterFile": "",
-            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles split each frame into as many tiles as the Vulkan decoder can work on in parallel. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
+            "notes": "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. 422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. auto tiles give the largest output as many tiles as the APV standard allows (at most 20x20 per frame), for parallel decoding by the Vulkan decoder. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it (e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work."
         },
         "PNG": {},
         "JPEG": {

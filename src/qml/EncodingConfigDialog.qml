@@ -220,8 +220,8 @@ Dialog {
         if (encoding.profile !== undefined && helpers.profileModel(codec).indexOf(encoding.profile) < 0) {
             delete encoding.profile
         }
-        if (encoding.tileSize !== undefined && helpers.tileSizeModel(codec).indexOf(encoding.tileSize) < 0) {
-            delete encoding.tileSize
+        if (encoding.tileWidth !== undefined && helpers.tileWidthModel(codec).indexOf(encoding.tileWidth) < 0) {
+            delete encoding.tileWidth
         }
         if (encoding.bitDepth !== undefined) {
             if (!helpers.supportsEncodingBitDepth(codec)) {
@@ -255,7 +255,7 @@ Dialog {
             return Math.min(range.max, Math.max(range.min, helpers.qualityValue(codec)))
         }
         case "profile": return controller.codecProfileFor(codec)
-        case "tileSize": return controller.codecTileSizeFor(codec)
+        case "tileWidth": return controller.codecTileWidthFor(codec)
         case "preset": return helpers.isNvencCodec(codec) ? controller.nvencPreset : controller.softwarePreset
         case "tune": return helpers.tuneValue(codec)
         case "bitDepth": return helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
@@ -286,7 +286,7 @@ Dialog {
         if (helpers.hasPreset(codec)) encoding.preset = controller.preset
         if (helpers.isTuneCodec(codec)) encoding.tune = helpers.tuneValue(codec)
         if (helpers.profileModel(codec).length > 0) encoding.profile = controller.codecProfileFor(codec)
-        if (helpers.tileSizeModel(codec).length > 0) encoding.tileSize = controller.codecTileSizeFor(codec)
+        if (helpers.tileWidthModel(codec).length > 0) encoding.tileWidth = controller.codecTileWidthFor(codec)
         if (helpers.supportsEncodingBitDepth(codec)) encoding.bitDepth = helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
         if (helpers.isNvencCodec(codec)) encoding.nvencHardwareFrames = controller.nvencHardwareFrames
         if (helpers.hasGop(codec)) {
@@ -409,7 +409,7 @@ Dialog {
         nameField.text = encoding ? encoding.name : ""
         const codec = currentCodec()
 
-        for (const check of [ codecSet, containerSet, qualitySet, presetSet, tuneSet, profileSet, tileSizeSet, bitDepthSet,
+        for (const check of [ codecSet, containerSet, qualitySet, presetSet, tuneSet, profileSet, tileWidthSet, bitDepthSet,
                               nvencHardwareFramesSet, gopSet, iframesSet, parameterFileSet ]) {
             check.checked = hasField(check.key)
         }
@@ -420,7 +420,7 @@ Dialog {
         presetCombo.currentIndex = presetCombo.model.indexOf(fieldValue("preset", uiDefault("preset")))
         tuneCombo.currentIndex = tuneCombo.model.indexOf(fieldValue("tune", uiDefault("tune")))
         profileCombo.currentIndex = Math.max(0, profileCombo.model.indexOf(fieldValue("profile", uiDefault("profile"))))
-        tileSizeCombo.currentIndex = Math.max(0, tileSizeCombo.model.indexOf(fieldValue("tileSize", uiDefault("tileSize"))))
+        tileWidthCombo.currentIndex = Math.max(0, tileWidthCombo.model.indexOf(fieldValue("tileWidth", uiDefault("tileWidth"))))
         bitDepthCombo.currentIndex = helpers.bitDepthIndex(codec, fieldValue("bitDepth", controller.encodingBitDepth))
         nvencHardwareFramesCheck.checked = fieldValue("nvencHardwareFrames", controller.nvencHardwareFrames)
         gopSpin.value = Math.round(fieldValue("gopSizeSeconds", controller.gopSizeSeconds) * 10)
@@ -615,15 +615,15 @@ Dialog {
                             onActivated: dialog.setField("profile", currentText)
                         }
 
-                        Label { text: qsTr("Tile size"); visible: tileSizeCombo.visible }
-                        FieldCheck { id: tileSizeSet; key: "tileSize"; visible: tileSizeCombo.visible }
+                        Label { text: qsTr("Tile width"); visible: tileWidthCombo.visible }
+                        FieldCheck { id: tileWidthSet; key: "tileWidth"; visible: tileWidthCombo.visible }
                         ComboBox {
-                            id: tileSizeCombo
+                            id: tileWidthCombo
                             Layout.fillWidth: true
                             visible: model.length > 0
-                            enabled: tileSizeSet.checked
-                            model: dialog.helpers ? dialog.helpers.tileSizeModel(dialog.currentCodec()) : []
-                            onActivated: dialog.setField("tileSize", currentText)
+                            enabled: tileWidthSet.checked
+                            model: dialog.helpers ? dialog.helpers.tileWidthModel(dialog.currentCodec()) : []
+                            onActivated: dialog.setField("tileWidth", currentText)
                         }
 
                         Label { text: qsTr("Bit depth"); visible: bitDepthCombo.visible }
@@ -694,7 +694,7 @@ Dialog {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
                             opacity: 0.65
-                            text: qsTr("Unchecked settings use the values from the Encoding section. Only the settings the codec uses are shown. Changing the codec removes a preset, tune, profile, tile size or container that the new codec does not support, and moves quality and bit depth into its range.")
+                            text: qsTr("Unchecked settings use the values from the Encoding section. Only the settings the codec uses are shown. Changing the codec removes a preset, tune, profile, tile width or container that the new codec does not support, and moves quality and bit depth into its range.")
                         }
                     }
                 }

@@ -26,7 +26,7 @@ The codec C-Slice starts with, the Matroska preference, the output frame rate, t
 
 ## Codecs
 
-Each codec has its own startup settings, stored in `data/codecs/codec-settings.json`. Pick a codec to see its settings. Only the settings that apply to the codec are shown: preset, tune, CUDA hardware frames, quality (CRF, CQ, QScale or QP), bit depth, profile, tile size, GOP size, and parameter file.
+Each codec has its own startup settings, stored in `data/codecs/codec-settings.json`. Pick a codec to see its settings. Only the settings that apply to the codec are shown: preset, tune, CUDA hardware frames, quality (CRF, CQ, QScale or QP), bit depth, profile, tile width, GOP size, and parameter file.
 
 A codec gets these values when C-Slice starts with it, and when you pick it in the main window's **Encoding** section for the first time in a session. Values you change in the main window are kept for that codec until C-Slice restarts or the startup values are reloaded.
 

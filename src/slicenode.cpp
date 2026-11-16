@@ -79,7 +79,7 @@ struct EncodingSettings {
     bool nvencHardwareFrames = false;
     int encodingBitDepth = 8;
     std::string codecProfile;
-    std::string tileSize;
+    std::string tileWidth;
     std::string parameterFile;
     bool useOnlyIframes = false;
     int gopSize = 1;
@@ -735,8 +735,8 @@ bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i,
     else if (arg == "-codec-profile" && hasValue(arguments, i)) {
         settings.codecProfile = arguments[++i];
     }
-    else if (arg == "-tile-size" && hasValue(arguments, i)) {
-        settings.tileSize = arguments[++i];
+    else if (arg == "-tile-width" && hasValue(arguments, i)) {
+        settings.tileWidth = arguments[++i];
     }
     else if (arg == "-parameterFile" && hasValue(arguments, i)) {
         settings.parameterFile = arguments[++i];
@@ -1662,7 +1662,7 @@ void initializeEncoders()
         options.nvencHardwareFrames = encoding.nvencHardwareFrames;
         options.encodingBitDepth = encoding.encodingBitDepth;
         options.codecProfile = encoding.codecProfile;
-        options.tileSize = encoding.tileSize;
+        options.tileWidth = encoding.tileWidth;
         options.parameterFile = encoding.parameterFile;
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;

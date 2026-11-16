@@ -6,6 +6,7 @@
  */
 
 #include "sliceencodingconfig.h"
+#include "sliceencoder.h"
 
 #include <QDir>
 #include <QFile>
@@ -110,34 +111,27 @@ QString resolvedCodecProfile(const QString &codec, const QString &profile)
     return profiles.contains(value) ? value : profiles.first();
 }
 
-QStringList tileSizesForCodec(const QString &codec)
+QStringList tileWidthsForCodec(const QString &codec)
 {
     const QString normalized = normalizedCodec(codec);
-    if (normalized == QStringLiteral("apv")) {
-        // liboapv: tile size in pixels. Below 256x128, or more than 20x20 tiles per frame,
-        // needs an UNCONST profile (the patched FFmpeg); without it, auto is used instead.
-        return { QStringLiteral("auto"), QStringLiteral("64x64"), QStringLiteral("128x64"), QStringLiteral("128x128"),
-                 QStringLiteral("256x128"), QStringLiteral("256x256"), QStringLiteral("512x128"),
-                 QStringLiteral("512x256"), QStringLiteral("1024x512"), QStringLiteral("2048x1024") };
+    if (normalized != QStringLiteral("apv") && normalized != QStringLiteral("apv vulkan")) {
+        return {};
     }
-    if (normalized == QStringLiteral("apv vulkan")) {
-        // apv_vulkan: tile size in 16-pixel macroblocks, at most 32x16 and 256 macroblocks per
-        // tile. Tiles that would give more tiles per frame than the encoder supports (64x64
-        // with the patched FFmpeg, otherwise 20x20) are enlarged by the encoder.
-        return { QStringLiteral("auto"), QStringLiteral("32x32"), QStringLiteral("64x32"), QStringLiteral("64x64"),
-                 QStringLiteral("128x64"), QStringLiteral("128x128"), QStringLiteral("256x64"), QStringLiteral("256x128"),
-                 QStringLiteral("512x64"), QStringLiteral("256x256"), QStringLiteral("512x128") };
+    // auto picks one of the other widths for the largest output (CSlice::apvAutoTileWidth).
+    QStringList widths { QStringLiteral("auto") };
+    for (const int width : apvTileWidthOptions(normalized == QStringLiteral("apv vulkan"))) {
+        widths << QString::number(width);
     }
-    return {};
+    return widths;
 }
 
-QString resolvedTileSize(const QString &codec, const QString &tileSize)
+QString resolvedTileWidth(const QString &codec, const QString &tileWidth)
 {
-    const QStringList sizes = tileSizesForCodec(codec);
+    const QStringList sizes = tileWidthsForCodec(codec);
     if (sizes.isEmpty()) {
         return QString();
     }
-    const QString value = tileSize.trimmed().toLower();
+    const QString value = tileWidth.trimmed().toLower();
     return sizes.contains(value) ? value : sizes.first();
 }
 
@@ -217,7 +211,7 @@ EncodingConfig EncodingConfig::load(const QString &filePath)
         profile.preset = optionalString(object, QStringLiteral("preset"));
         profile.tune = optionalString(object, QStringLiteral("tune"));
         profile.profile = optionalString(object, QStringLiteral("profile"));
-        profile.tileSize = optionalString(object, QStringLiteral("tileSize"));
+        profile.tileWidth = optionalString(object, QStringLiteral("tileWidth"));
         profile.parameterFile = optionalString(object, QStringLiteral("parameterFile"));
         profile.quality = optionalInt(object, QStringLiteral("quality"));
         profile.bitDepth = optionalInt(object, QStringLiteral("bitDepth"));
@@ -245,15 +239,15 @@ EncodingConfig EncodingConfig::load(const QString &filePath)
                         .arg(profile.name, *profile.profile, codec, profiles.join(QStringLiteral(", ")), profiles.first());
                 }
             }
-            if (profile.tileSize && !profile.tileSize->isEmpty()) {
-                const QStringList sizes = tileSizesForCodec(codec);
+            if (profile.tileWidth && !profile.tileWidth->isEmpty()) {
+                const QStringList sizes = tileWidthsForCodec(codec);
                 if (sizes.isEmpty()) {
-                    config.m_errors << QStringLiteral("Encoding '%1': %2 has no tile size setting; tileSize '%3' is ignored.")
-                        .arg(profile.name, codec, *profile.tileSize);
+                    config.m_errors << QStringLiteral("Encoding '%1': %2 has no tile width setting; tileWidth '%3' is ignored.")
+                        .arg(profile.name, codec, *profile.tileWidth);
                 }
-                else if (!sizes.contains(profile.tileSize->toLower())) {
-                    config.m_errors << QStringLiteral("Encoding '%1': tileSize '%2' is not valid for %3 (%4); '%5' is used.")
-                        .arg(profile.name, *profile.tileSize, codec, sizes.join(QStringLiteral(", ")), sizes.first());
+                else if (!sizes.contains(profile.tileWidth->toLower())) {
+                    config.m_errors << QStringLiteral("Encoding '%1': tileWidth '%2' is not valid for %3 (%4); '%5' is used.")
+                        .arg(profile.name, *profile.tileWidth, codec, sizes.join(QStringLiteral(", ")), sizes.first());
                 }
             }
             if (profile.bitDepth) {

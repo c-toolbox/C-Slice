@@ -90,7 +90,7 @@ class SliceController : public QObject {
     Q_PROPERTY(QString nvencPreset READ nvencPreset WRITE setNvencPreset NOTIFY nvencPresetChanged)
     Q_PROPERTY(QString libxTune READ libxTune WRITE setLibxTune NOTIFY libxTuneChanged)
     Q_PROPERTY(QString codecProfiles READ codecProfiles WRITE setCodecProfiles NOTIFY codecProfilesChanged)
-    Q_PROPERTY(QString codecTileSizes READ codecTileSizes WRITE setCodecTileSizes NOTIFY codecTileSizesChanged)
+    Q_PROPERTY(QString codecTileWidths READ codecTileWidths WRITE setCodecTileWidths NOTIFY codecTileWidthsChanged)
     Q_PROPERTY(QString nvencTune READ nvencTune WRITE setNvencTune NOTIFY nvencTuneChanged)
     Q_PROPERTY(bool nvencHardwareFrames READ nvencHardwareFrames WRITE setNvencHardwareFrames NOTIFY nvencHardwareFramesChanged)
     Q_PROPERTY(int encodingBitDepth READ encodingBitDepth WRITE setEncodingBitDepth NOTIFY encodingBitDepthChanged)
@@ -308,13 +308,13 @@ public:
     // The profile used for the codec: the chosen one, otherwise the codec default.
     Q_INVOKABLE QString codecProfileFor(const QString &codec) const;
     Q_INVOKABLE void setCodecProfileFor(const QString &codec, const QString &profile);
-    // Tile size chosen per codec (APV), as "Codec=WxH;..." with WxH in pixels or "auto".
-    QString codecTileSizes() const;
-    void setCodecTileSizes(const QString &codecTileSizes);
-    // The tile size used for the codec: the chosen one, otherwise "auto"; empty when the
-    // codec has no tile size setting.
-    Q_INVOKABLE QString codecTileSizeFor(const QString &codec) const;
-    Q_INVOKABLE void setCodecTileSizeFor(const QString &codec, const QString &tileSize);
+    // Tile width chosen per codec (APV), as "Codec=width;..." with the width in pixels or "auto".
+    QString codecTileWidths() const;
+    void setCodecTileWidths(const QString &codecTileWidths);
+    // The tile width used for the codec: the chosen one, otherwise "auto"; empty when the
+    // codec has no tile width setting.
+    Q_INVOKABLE QString codecTileWidthFor(const QString &codec) const;
+    Q_INVOKABLE void setCodecTileWidthFor(const QString &codec, const QString &tileWidth);
 
     QString nvencTune() const;
     void setNvencTune(const QString &nvencTune);
@@ -365,7 +365,12 @@ public:
     // settings apply.
     Q_INVOKABLE QVariantMap qualityRangeForCodec(const QString &codec) const;
     Q_INVOKABLE QStringList codecProfilesForCodec(const QString &codec) const;
-    Q_INVOKABLE QStringList tileSizesForCodec(const QString &codec) const;
+    Q_INVOKABLE QStringList tileWidthsForCodec(const QString &codec) const;
+    // The APV tiles of the largest selected output that encodes with the codec, for a tile
+    // width ("auto" or pixels): { "width", "height", "columns", "rows", "outputWidth",
+    // "outputHeight", "output" }. Empty when no selected output uses the codec, the codec
+    // has no tiles or the encoder chooses them.
+    Q_INVOKABLE QVariantMap apvTilesForLargestOutput(const QString &codec, const QString &tileWidth) const;
     Q_INVOKABLE QVariantList bitDepthsForCodec(const QString &codec) const;
     Q_INVOKABLE bool isIntraOnlyCodec(const QString &codec) const;
     Q_INVOKABLE QVariantMap loadEncodingConfigDocument(const QString &path) const;
@@ -376,7 +381,7 @@ public:
     // its startup settings. setCodec() only changes the codec.
     Q_INVOKABLE void selectCodec(const QString &codec);
     Q_INVOKABLE QString codecStartupSettingsPath() const;
-    // { codec: { "preset", "tune", "quality", "profile", "tileSize", "bitDepth",
+    // { codec: { "preset", "tune", "quality", "profile", "tileWidth", "bitDepth",
     //            "nvencHardwareFrames", "gopSizeSeconds", "useOnlyIframes", "parameterFile" } }
     // with only the fields that apply to each codec.
     Q_INVOKABLE QVariantMap codecStartupSettings() const;
@@ -520,7 +525,7 @@ Q_SIGNALS:
     void nvencPresetChanged();
     void libxTuneChanged();
     void codecProfilesChanged();
-    void codecTileSizesChanged();
+    void codecTileWidthsChanged();
     void nvencTuneChanged();
     void nvencHardwareFramesChanged();
     void encodingBitDepthChanged();
@@ -631,7 +636,7 @@ private:
         QString libxTune;
         QString nvencTune;
         QString codecProfile;  // ProRes profile, APV chroma format or HAP format; empty for none
-        QString tileSize;      // APV tile size "WxH" in pixels or "auto"; empty for codecs without tiles
+        QString tileWidth;      // APV tile width in pixels or "auto"; empty for codecs without tiles
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
         int constantQuality = 23;
@@ -716,7 +721,7 @@ private:
     QString m_nvencPreset = QStringLiteral("High quality (P6)");
     QString m_libxTune = QStringLiteral("fastdecode");
     QString m_codecProfiles;
-    QString m_codecTileSizes;
+    QString m_codecTileWidths;
     QString m_nvencTune = QStringLiteral("High quality");
     bool m_nvencHardwareFrames = false;
     int m_encodingBitDepth = 8;
@@ -841,7 +846,7 @@ public:
         QString nvencPreset;
         QString libxTune;
         QString codecProfiles;
-        QString codecTileSizes;
+        QString codecTileWidths;
         QString nvencTune;
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;

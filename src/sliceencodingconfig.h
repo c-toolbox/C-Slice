@@ -26,7 +26,7 @@ struct EncodingProfile {
     std::optional<QString> preset;
     std::optional<QString> tune;           // libx264/libx265 tune or NVENC tune, depending on codec
     std::optional<QString> profile;        // ProRes profile, APV chroma format or HAP format
-    std::optional<QString> tileSize;       // APV tile size "WxH" in pixels, or "auto"
+    std::optional<QString> tileWidth;       // APV tile width in pixels, or "auto"
     std::optional<QString> parameterFile;  // empty string clears the UI parameter file
     std::optional<int> quality;            // CRF, CQ, QScale or QP, depending on codec (see qualityRangeForCodec)
     std::optional<int> bitDepth;
@@ -56,15 +56,16 @@ QStringList codecProfilesForCodec(const QString &codec);
 // (empty when the codec has no profiles).
 QString resolvedCodecProfile(const QString &codec, const QString &profile);
 
-// Valid tile sizes ("WxH" in pixels) for the codec, "auto" (chosen from the output
-// resolution for fast Vulkan decoding) first. Empty when the codec has no tile setting.
-// Software APV takes 64x64 and larger (below 256x128 with an UNCONST profile, which needs
-// the patched FFmpeg); APV Vulkan takes 32x32 up to 512x128 or 256x256 per tile.
-QStringList tileSizesForCodec(const QString &codec);
+// Valid APV tile widths in pixels for the codec, "auto" (the whole tile size chosen from
+// the output resolution for fast Vulkan decoding) first. Empty when the codec has no tile
+// setting. The encoder picks the tile height for the output resolution (see SliceEncoder).
+// Software APV takes 64 to 2048 (below 256 with an UNCONST profile, which needs the
+// patched FFmpeg); APV Vulkan takes 64 to 512.
+QStringList tileWidthsForCodec(const QString &codec);
 
-// Returns tileSize when it is valid for the codec, otherwise "auto" (empty when the codec
+// Returns tileWidth when it is valid for the codec, otherwise "auto" (empty when the codec
 // has no tile setting).
-QString resolvedTileSize(const QString &codec, const QString &tileSize);
+QString resolvedTileWidth(const QString &codec, const QString &tileWidth);
 
 // Encoding bit depths the codec supports, the default first. Empty when the bit depth
 // is fixed by the codec.

@@ -24,7 +24,7 @@ struct CodecSettings {
     QString preset;         // libx264/libx265, liboapv or NVENC preset
     QString tune;           // libx264/libx265 or NVENC tune
     QString profile;        // ProRes profile, APV chroma format or HAP format
-    QString tileSize;       // APV tile size "WxH" in pixels, or "auto"
+    QString tileWidth;       // APV tile width in pixels, or "auto"
     QString parameterFile;  // FFmpeg parameter JSON, empty for none
     QString notes;          // free text kept in the JSON file, not used by C-Slice
     int quality = -1;       // CRF, CQ, QScale or QP (see qualityRangeForCodec); -1 for none
@@ -53,7 +53,7 @@ QStringList knownCodecs();
 //   "codecs": {
 //     "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
 //               "gopSizeSeconds": 1.0, "useOnlyIframes": false, "parameterFile": "" },
-//     "APV":  { "preset": "medium", "profile": "422", "bitDepth": 10, "tileSize": "auto", "quality": 32 },
+//     "APV":  { "preset": "fast", "profile": "422", "bitDepth": 10, "tileWidth": "auto", "quality": 32 },
 //     ...
 //   }
 // }

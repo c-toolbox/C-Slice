@@ -39,7 +39,7 @@ Quality controls depend on codec. Lower values give higher quality in every case
 | APV | **QP** | 0–63 |
 | APV Vulkan | **QP** | 0–255 |
 
-Each codec keeps its own quality, preset, tune, profile, tile size, bit depth, GOP and parameter-file values. When you pick a codec in the **Encoding** section it gets the values it had earlier in the session, otherwise its startup settings from **Preferences > Codecs** (stored in `data/codecs/codec-settings.json`). When a value is outside a codec's range, the nearest valid value is used.
+Each codec keeps its own quality, preset, tune, profile, tile width, bit depth, GOP and parameter-file values. When you pick a codec in the **Encoding** section it gets the values it had earlier in the session, otherwise its startup settings from **Preferences > Codecs** (stored in `data/codecs/codec-settings.json`). When a value is outside a codec's range, the nearest valid value is used.
 
 ### Codec startup settings
 
@@ -53,14 +53,14 @@ The built-in startup settings are:
 | VP8 / VP9 | QScale 10 / 24, GOP 1.0 s |
 | HAP | format `hap`, parameter file `parameters/hap.json` (12 chunks for multithreaded decoding) |
 | ProRes | profile `standard` (422), QScale 0 |
-| APV, APV Vulkan | chroma `422`, 10-bit, tile size `auto`, QP 32, preset `medium` (software APV) |
+| APV, APV Vulkan | chroma `422`, 10-bit, tile width `auto`, QP 32, preset `fast` (software APV) |
 | FFV1 | 10-bit |
 | JPEG | QScale 2 |
 
 The ProRes and APV settings target real-time 8K 60 fps playback at a small file size without visible quality loss:
 
 - **ProRes 422 (standard)** is visually lossless for delivery at about two thirds of the HQ data rate (about 3.3 Gbit/s instead of 5 Gbit/s at 8K60). QScale `0` lets the encoder size every frame from the profile, which gives a steady data rate. The 4444 profiles add data and decoding work.
-- **APV 422-10** is the lightest APV profile to decode. 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. `auto` tiles split each frame into as many tiles as the Vulkan GPU decoder can decode in parallel. QP 32, the OpenAPV default, gives small files with very little visible loss. For critical content such as dark gradients, lower it (for example to 28), at the cost of larger files and more decoding work. The software APV preset only changes the encoding effort, not the decoding cost.
+- **APV 422-10** is the lightest APV profile to decode. 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. `auto` tiles give the largest output as many tiles as the APV standard allows (at most 20×20 per frame), so the Vulkan GPU decoder can decode them in parallel. QP 32, the OpenAPV default, gives small files with very little visible loss. For critical content such as dark gradients, lower it (for example to 28), at the cost of larger files and more decoding work. The software APV preset only changes the encoding effort, not the decoding cost: `fast` keeps encoding quick, and the slower presets give files that are at most a few percent smaller.
 
 HAP and FFV1 have no quality setting. FFV1 is lossless, and HAP quality is set by its format.
 
@@ -83,33 +83,45 @@ Some settings only apply to some codecs. The UI and the encoding config editor s
 
 Choose the profile under **Encoding** (labelled **ProRes profile**, **Chroma** or **HAP format**), or with `profile` in an encoding config. Each codec remembers its own choice.
 
-### APV tile size
+### APV tile width
 
-APV splits each frame into tiles that are encoded and decoded independently. Smaller tiles let a player decode more of a frame in parallel, at a small cost in compression. Set it with **Tile size** under **Encoding**, or with `tileSize` in an encoding config. Each APV codec remembers its own choice.
+APV splits each frame into tiles that are encoded and decoded independently. Smaller tiles let a player decode more of a frame in parallel, at a small cost in compression. Set the tile width with **Tile width** under **Encoding**, or with `tileWidth` in an encoding config. Each APV codec remembers its own choice.
 
-`auto` is the default. It picks the tile size from the output resolution so that the output decodes fast with FFmpeg's Vulkan (GPU) APV decoder. That decoder decodes each tile on its own, so more, smaller tiles decode faster. `auto` uses as many tiles as a frame can have, but no tiles smaller than 64×48, which only make the file larger.
+You choose only the tile width. The encoder picks the tile height for each output resolution: the height that splits the frame height into rows of equal height and is closest to the width, so the tiles are close to square and there is no short row at the bottom. When no such height is within 1.5 times the width, the tiles are square and the last row is shorter. Next to **Tile width**, C-Slice shows the tiles of the largest selected output that encodes with the codec, for example *32 × 30 tiles of 128×144 at 4096×4320*. The log shows the tile size that is used for each output.
 
-C-Slice is built against a patched FFmpeg ([eriksunden/FFmpeg](https://github.com/eriksunden/FFmpeg), branch `release/9.1`) that allows up to 64×64 tiles per frame and tiles smaller than 256×128. The APV standard allows at most 20×20 tiles of at least 256×128.
-
-| Output | `auto` with the patched FFmpeg (both encoders) | APV Vulkan, other FFmpeg | APV, other FFmpeg |
-| --- | --- | --- | --- |
-| 1920×1080 | 64×48 (30×23 tiles) | 96×64 | 256×128 |
-| 3840×2160 | 64×48 (60×45 tiles) | 192×112 | 256×128 |
-| 8092×2160 | 128×48 (64×45 tiles) | 416×112 | 416×128 |
-| 7680×4320 | 128×80 (60×54 tiles) | encoder chooses | 384×224 |
-
-Measured with the Vulkan decoder, more tiles decoded 15–36% faster than the standard 20×20 grid (3840×2160 and 8092×2160), for a 1–7% larger file.
-
-Software APV uses liboapv's unconstrained profile (`422-10-UNCONST`, `444-12-UNCONST`, …) for tiles below 256×128 or more than 20×20 tiles. C-Slice checks at startup of an encode whether the FFmpeg build supports it. Without the patched FFmpeg, software APV keeps to the standard limits, and a tile size outside them is replaced by `auto`.
-
-| Codec | Tile sizes (pixels) |
+| Codec | Tile widths (pixels) |
 | --- | --- |
-| APV | `auto`, `64x64`, `128x64`, `128x128`, `256x128`, `256x256`, `512x128`, `512x256`, `1024x512`, `2048x1024` |
-| APV Vulkan | `auto`, `32x32`, `64x32`, `64x64`, `128x64`, `128x128`, `256x64`, `256x128`, `512x64`, `256x256`, `512x128` |
+| APV | `auto`, `64`, `128`, `256`, `512`, `1024`, `2048` |
+| APV Vulkan | `auto`, `64`, `128`, `256`, `512` |
 
-APV Vulkan takes at most 512×128 or 256×256 per tile. When a tile size would give more tiles per frame than the encoder supports (64×64 with the patched FFmpeg, otherwise 20×20), the encoder enlarges the tiles. Tiles at the right and bottom edges are cut to fit the frame.
+Examples with APV Vulkan and the patched FFmpeg:
 
-Outputs with tiles below 256×128 or more than 20×20 tiles are outside the APV standard. They play with the patched FFmpeg, but other APV decoders, including unpatched FFmpeg, reject them. Choose a size of 256×128 or larger, with at most 20×20 tiles, for files that must play elsewhere.
+| Output | Width `128` | Width `256` |
+| --- | --- | --- |
+| 1920×1080 | 128×128 (15×9 tiles) | 256×256 (8×5 tiles) |
+| 3840×2160 | 128×144 (30×15 tiles) | 256×240 (15×9 tiles) |
+| 4096×4320 | 128×144 (32×30 tiles) | 256×240 (16×18 tiles) |
+| 7680×4320 | 128×144 (60×30 tiles) | 256×240 (30×18 tiles) |
+
+`auto` is the default. It picks one of the listed widths from the largest selected output that encodes with the codec: the smallest width that keeps that output within the 20×20 tiles per frame of the APV standard. That gives as many tiles as the standard allows, for parallel decoding with FFmpeg's Vulkan (GPU) APV decoder, without the larger files and the patched-FFmpeg requirement of more tiles. All outputs of the codec use that width; each output gets its own tile height. When no width keeps the output within 20×20 tiles, `auto` uses the widest one.
+
+| Largest output | `auto`, APV | `auto`, APV Vulkan |
+| --- | --- | --- |
+| 1920×1080 | 128×128 (15×9 tiles) | 128×128 (15×9 tiles) |
+| 3840×2160 | 256×240 (15×9 tiles) | 256×240 (15×9 tiles) |
+| 4096×4320 | 256×240 (16×18 tiles) | 256×240 (16×18 tiles) |
+| 8092×2160 | 512×432 (16×5 tiles) | 512×128 (16×17 tiles) |
+| 7680×4320 | 512×480 (15×9 tiles) | 512×96 (15×45 tiles) |
+
+APV Vulkan takes at most 32×16 macroblocks (512×256 pixels) and 256 macroblocks per tile, so wide tiles get a lower height. At 7680×4320 and larger it cannot stay within 20×20 tiles, so `auto` uses width 512 and the output is outside the APV standard. Use software APV for such outputs when they must play outside C-Slice.
+
+C-Slice is built against a patched FFmpeg ([eriksunden/FFmpeg](https://github.com/eriksunden/FFmpeg), branch `release/9.1`) that allows up to 64×64 tiles per frame and tiles smaller than 256×128. The APV standard allows at most 20×20 tiles of at least 256×128. Measured with the Vulkan decoder, more tiles than the 20×20 grid decoded 15–36% faster (3840×2160 and 8092×2160), for a 1–7% larger file. Choose a smaller width than `auto` to get them.
+
+Software APV uses liboapv's unconstrained profile (`422-10-UNCONST`, `444-12-UNCONST`, …) for tiles below 256×128 or more than 20×20 tiles. C-Slice checks at startup of an encode whether the FFmpeg build supports it. Without the patched FFmpeg, software APV keeps to the standard limits and widens or heightens the tiles to fit them.
+
+A tile width that the frame or the encoder cannot use is changed to the nearest one that fits, and the log says so. Tiles at the right and bottom edges are cut to fit the frame.
+
+Outputs with tiles below 256×128 or more than 20×20 tiles are outside the APV standard. `auto` stays within 20×20 tiles, but for outputs up to 2560 pixels wide it picks tiles narrower than 256. They play with the patched FFmpeg, but other APV decoders, including unpatched FFmpeg, reject them. For files that must play elsewhere, use software APV with an unpatched FFmpeg, or a tile width of 256 or more and check in the log that there are at most 20×20 tiles.
 
 ## Presets and tune
 
@@ -190,7 +202,7 @@ Every field except `name` is optional. If the encoding uses the codec selected i
 | `preset` | Encoder preset (libx264/libx265, NVENC, or software APV). |
 | `tune` | libx264/libx265 tune, or NVENC tune for NVENC codecs. |
 | `profile` | ProRes profile, APV chroma format, or HAP format (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and the codec default is used. |
-| `tileSize` | APV tile size in pixels, such as `"512x256"`, or `"auto"` (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and `auto` is used. |
+| `tileWidth` | APV tile width in pixels, such as `"128"`, or `"auto"`; the tile height is chosen for the output resolution (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and `auto` is used. |
 | `bitDepth` | `8` or `10` for H.264/H.265 and FFV1; `10` or `12` for APV. Other values use the nearest supported depth. |
 | `nvencHardwareFrames` | Use the CUDA hardware-frame input path for NVENC. |
 | `useOnlyIframes`, `gopSizeSeconds` | Keyframe control, as in the UI. Ignored by intra-only codecs (ProRes, APV, HAP, FFV1). |
