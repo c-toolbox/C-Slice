@@ -931,7 +931,9 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
             setCodecOption(codecOptions, "tune", libxTuneName(m_libxTune));
         }
         if (isLibx && m_codecContext->codec_id == AV_CODEC_ID_H264) {
-            setCodecOption(codecOptions, "profile", "high");
+            // High is 8-bit only; 10-bit 4:2:0 needs High 10.
+            const bool tenBit = m_codecContext->pix_fmt == AV_PIX_FMT_YUV420P10;
+            setCodecOption(codecOptions, "profile", tenBit ? "high10" : "high");
         }
         if (isLibx) {
             setCodecOption(codecOptions, "preset", m_preset);

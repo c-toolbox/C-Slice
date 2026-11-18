@@ -10,6 +10,7 @@
 #include "sliceencoder.h"
 #include "slicesettings.h"
 #include "slicevideoloader.h"
+#include "slicewuffs.h"
 #include "utils/imagesequenceutils.h"
 
 #include <QCoreApplication>
@@ -141,6 +142,10 @@ QString normalizedMappingMode(QString mode)
         mode.compare(QStringLiteral("Plane"), Qt::CaseInsensitive) == 0) {
         return QStringLiteral("Plane");
     }
+    if (mode.compare(QStringLiteral("Flat"), Qt::CaseInsensitive) == 0 ||
+        mode.compare(QStringLiteral("Flat (match input)"), Qt::CaseInsensitive) == 0) {
+        return QStringLiteral("Flat");
+    }
     return QStringLiteral("Dome");
 }
 
@@ -210,13 +215,7 @@ bool isCrfCodecName(const QString &codec)
     return normalized == QStringLiteral("h264") || normalized == QStringLiteral("h265") || normalized == QStringLiteral("hevc");
 }
 
-bool isApvCodecName(const QString &codec)
-{
-    const QString normalized = normalizedCodec(codec);
-    return normalized == QStringLiteral("apv") || normalized == QStringLiteral("apv vulkan");
-}
-
-// Only the liboapv software encoder exposes speed presets; apv_vulkan does not.
+// Only the liboapv
 bool isSoftwareApvCodecName(const QString &codec)
 {
     return normalizedCodec(codec) == QStringLiteral("apv");
@@ -910,6 +909,24 @@ QVariantMap sequenceResultToMap(const ImageSequenceScanResult &sequence)
     return values;
 }
 
+// Reads the header of the first sequence frame, falling back to the selected file.
+void insertFirstFrameSize(QVariantMap &values, const QString &selectedPath, const ImageSequenceScanResult &sequence)
+{
+    QString framePath = selectedPath;
+    if (sequence.ok) {
+        const QString firstPath = ImageSequenceUtils::buildFramePath(QFileInfo(selectedPath).absolutePath(),
+            sequence.prefix, sequence.digitCount, sequence.suffix, sequence.firstIndex);
+        if (QFileInfo::exists(firstPath)) {
+            framePath = firstPath;
+        }
+    }
+    CSlice::Wuffs::ImageInfo info;
+    if (CSlice::Wuffs::readImageInfo(filesystemPathFromQString(framePath), info)) {
+        values.insert(QStringLiteral("width"), info.width);
+        values.insert(QStringLiteral("height"), info.height);
+    }
+}
+
 ImageSequenceScanResult sequenceResultFromMap(const QVariantMap &values)
 {
     ImageSequenceScanResult sequence;
@@ -1010,10 +1027,14 @@ protected:
 
             QVariantMap leftSequence;
             if (scanLeft) {
-                leftSequence = sequenceResultToMap(ImageSequenceUtils::scanImageSequence(leftPath, [this, requestId](int indexedFiles) {
+                const ImageSequenceScanResult scan = ImageSequenceUtils::scanImageSequence(leftPath, [this, requestId](int indexedFiles) {
                     publishProgress(requestId, indexedFiles);
                     return !requestRestartedOrStopping(requestId);
-                }));
+                });
+                leftSequence = sequenceResultToMap(scan);
+                if (!requestRestartedOrStopping(requestId)) {
+                    insertFirstFrameSize(leftSequence, leftPath, scan);
+                }
             }
 
             if (requestRestartedOrStopping(requestId)) {
@@ -1199,8 +1220,8 @@ SliceController::SliceController(QObject *parent)
     }, this);
     m_imageSequenceIndexThread->start();
 
-    m_videoMetadataThread = new VideoMetadataThread([this](int requestId, bool adoptDetectedRange, bool probeLeft, bool probeRight, const QString &leftPath, const QString &rightPath, const QVariantMap &leftMetadata, const QVariantMap &rightMetadata) {
-        QMetaObject::invokeMethod(this, [this, requestId, adoptDetectedRange, probeLeft, probeRight, leftPath, rightPath, leftMetadata, rightMetadata]() {
+    m_videoMetadataThread = new VideoMetadataThread([this](int requestId, bool adoptDetectedRange, bool probeLeft, bool probeRight, const QString &, const QString &, const QVariantMap &leftMetadata, const QVariantMap &rightMetadata) {
+        QMetaObject::invokeMethod(this, [this, requestId, adoptDetectedRange, probeLeft, probeRight, leftMetadata, rightMetadata]() {
             if (requestId != m_sequenceIndexRequestId) {
                 return;
             }
@@ -1218,6 +1239,7 @@ SliceController::SliceController(QObject *parent)
 
             const int frameCount = leftMetadata.value(QStringLiteral("frameCount")).toInt();
             const int lastFrame = std::max(0, frameCount - 1);
+            setInputSize(leftMetadata.value(QStringLiteral("width")).toInt(), leftMetadata.value(QStringLiteral("height")).toInt());
             if (frameCount > 0) {
                 const bool detectedRangeChanged = !m_hasIndexedRange || m_indexedStartIndex != 0 || m_indexedStopIndex != lastFrame;
                 m_hasIndexedRange = true;
@@ -1839,8 +1861,15 @@ void SliceController::setMappingMode(const QString &mappingMode)
 {
     const QString value = normalizedMappingMode(mappingMode);
     if (m_mappingMode == value) return;
+    const bool flatChanged = (m_mappingMode == QStringLiteral("Flat")) != (value == QStringLiteral("Flat"));
     m_mappingMode = value;
     Q_EMIT mappingModeChanged();
+    if (flatChanged) {
+        updateOutputCountFromConfiguration();
+        if (value == QStringLiteral("Flat") && m_flatOutputWidth == 0 && m_inputWidth > 0) {
+            setFlatOutputWidth(m_inputWidth);
+        }
+    }
     notifyCommandChanged();
 }
 
@@ -2047,6 +2076,29 @@ void SliceController::setPlaneAspectRatio(int planeAspectRatio)
     const int value = std::clamp(planeAspectRatio, 0, 2);
     if (m_planeAspectRatio == value) return;
     m_planeAspectRatio = value;
+    Q_EMIT layerSettingsChanged();
+    notifyCommandChanged();
+}
+
+int SliceController::flatOutputWidth() const { return m_flatOutputWidth; }
+void SliceController::setInputSize(int width, int height)
+{
+    if (width <= 0 || height <= 0 || (m_inputWidth == width && m_inputHeight == height)) {
+        return;
+    }
+    m_inputWidth = width;
+    m_inputHeight = height;
+    Q_EMIT inputSizeChanged();
+    if (m_mappingMode == QStringLiteral("Flat")) {
+        setFlatOutputWidth(width);
+    }
+}
+
+void SliceController::setFlatOutputWidth(int flatOutputWidth)
+{
+    const int value = std::clamp(flatOutputWidth, 0, 65536);
+    if (m_flatOutputWidth == value) return;
+    m_flatOutputWidth = value;
     Q_EMIT layerSettingsChanged();
     notifyCommandChanged();
 }
@@ -3166,9 +3218,11 @@ QStringList SliceController::buildArguments(bool verifyOnly) const
     QStringList arguments;
     const QString configurationPath = configuredSlicePath(m_configuration, QStringLiteral("configs/default.json"));
     arguments << QStringLiteral("--node")
-              << QStringLiteral("-input-type") << nodeInputTypeArgument(m_inputType)
-              << QStringLiteral("--config") << cleanNativePath(configurationPath)
-              << QStringLiteral("-left") << cleanNativePath(absolutePathFromWorkingDirectory(m_leftInput));
+              << QStringLiteral("-input-type") << nodeInputTypeArgument(m_inputType);
+    if (m_mappingMode != QStringLiteral("Flat")) {
+        arguments << QStringLiteral("--config") << cleanNativePath(configurationPath);
+    }
+    arguments << QStringLiteral("-left") << cleanNativePath(absolutePathFromWorkingDirectory(m_leftInput));
 
     if (m_stereo && !m_rightInput.isEmpty()) {
         arguments << QStringLiteral("-right") << cleanNativePath(absolutePathFromWorkingDirectory(m_rightInput));
@@ -3243,6 +3297,9 @@ QStringList SliceController::buildArguments(bool verifyOnly) const
                   << QString::number(m_planeWidth, 'f', 4)
                   << QString::number(m_planeHeight, 'f', 4)
                   << QString::number(m_planeAspectRatio);
+    }
+    if (m_mappingMode == QStringLiteral("Flat") && m_flatOutputWidth > 0) {
+        arguments << QStringLiteral("-flat-width") << QString::number(m_flatOutputWidth);
     }
 
     for (int i = 0; i < m_outputCount; ++i) {
@@ -4548,6 +4605,13 @@ int SliceController::expectedSliceFrameCount() const
 
 void SliceController::updateOutputCountFromConfiguration()
 {
+    if (m_mappingMode == QStringLiteral("Flat")) {
+        // Flat renders a single output sized to the input; the SGCT configuration is not used.
+        m_outputEnabled = { true };
+        setOutputNames({ QStringLiteral("Flat") });
+        appendLog(QStringLiteral("Flat mapping renders one output matching the input resolution."));
+        return;
+    }
     const QStringList outputNames = outputNamesInConfiguration(configuredSlicePath(m_configuration, QStringLiteral("configs/default.json")));
     if (!outputNames.isEmpty()) {
         setOutputNames(outputNames);
@@ -4555,7 +4619,7 @@ void SliceController::updateOutputCountFromConfiguration()
     }
 }
 
-void SliceController::setOutputCountAndNamesSilent(int count, const QStringList &names)
+void SliceController::setOutputCountAndNamesSilent([[maybe_unused]] int count, const QStringList &names)
 {
     // Set output count and names without triggering re-index or validation.
     // This is used when restoring job settings from disk to avoid the side-effect
@@ -4849,6 +4913,12 @@ void SliceController::updateSequenceStatusFromScans(bool adoptDetectedRange,
     const QVariantMap &rightSequenceValues)
 {
     const ImageSequenceScanResult leftSequence = sequenceResultFromMap(leftSequenceValues);
+    const int leftWidth = leftSequenceValues.value(QStringLiteral("width")).toInt();
+    const int leftHeight = leftSequenceValues.value(QStringLiteral("height")).toInt();
+    setInputSize(leftWidth, leftHeight);
+    const QString sizeText = leftWidth > 0 && leftHeight > 0
+        ? QStringLiteral("%1x%2").arg(leftWidth).arg(leftHeight)
+        : QString();
     if (!leftSequence.ok) {
         if (m_hasIndexedRange) {
             m_hasIndexedRange = false;
@@ -4865,7 +4935,9 @@ void SliceController::updateSequenceStatusFromScans(bool adoptDetectedRange,
 
         const QFileInfo leftInfo(leftPath);
         setSequenceStatus(leftInfo.exists()
-            ? QStringLiteral("Single image: %1").arg(leftInfo.fileName())
+            ? (sizeText.isEmpty()
+                ? QStringLiteral("Single image: %1").arg(leftInfo.fileName())
+                : QStringLiteral("Single image: %1, %2").arg(leftInfo.fileName(), sizeText))
             : leftSequence.message);
         return;
     }
@@ -4897,6 +4969,9 @@ void SliceController::updateSequenceStatusFromScans(bool adoptDetectedRange,
         .arg(leftSequence.count)
         .arg(frameNumber(leftSequence.firstIndex, leftSequence.digitCount))
         .arg(frameNumber(leftSequence.lastIndex, leftSequence.digitCount));
+    if (!sizeText.isEmpty()) {
+        details << sizeText;
+    }
     details << QStringLiteral("pattern %1").arg(sequencePattern(leftSequence));
     details << QStringLiteral("selected %1").arg(frameNumber(leftSequence.selectedIndex, leftSequence.digitCount));
     details << QStringLiteral("range %1-%2 step %3: %4 output frames")
@@ -5461,6 +5536,7 @@ SliceController::JobInfo SliceController::captureCurrentJobSettings() const
     info.planeWidth = m_planeWidth;
     info.planeHeight = m_planeHeight;
     info.planeAspectRatio = m_planeAspectRatio;
+    info.flatOutputWidth = m_flatOutputWidth;
     info.codec = m_codec;
     info.preset = preset();
     info.softwarePreset = m_softwarePreset;
@@ -5562,6 +5638,7 @@ void SliceController::applyJobSettings(const JobInfo &info)
     setPlaneWidth(info.planeWidth);
     setPlaneHeight(info.planeHeight);
     setPlaneAspectRatio(info.planeAspectRatio);
+    setFlatOutputWidth(info.flatOutputWidth);
     setCodec(info.codec);
     setPreset(info.preset);
     setSoftwarePreset(info.softwarePreset);
@@ -5655,6 +5732,7 @@ QJsonObject SliceController::jobInfoToJson(const JobInfo &info)
         { QStringLiteral("planeHorizontal"), info.planeHorizontal }, { QStringLiteral("planeVertical"), info.planeVertical },
         { QStringLiteral("planeWidth"), info.planeWidth }, { QStringLiteral("planeHeight"), info.planeHeight },
         { QStringLiteral("planeAspectRatio"), info.planeAspectRatio },
+        { QStringLiteral("flatOutputWidth"), info.flatOutputWidth },
         { QStringLiteral("maxEncoderThreads"), info.maxEncoderThreads },
         { QStringLiteral("imageBufferingThreadCount"), info.imageBufferingThreadCount },
         { QStringLiteral("captureGpuSlots"), info.captureGpuSlots },
@@ -5762,6 +5840,7 @@ bool SliceController::jobInfoFromJson(const QJsonObject &json, JobInfo *info, QS
     result.planeWidth = settings.value(QStringLiteral("planeWidth")).toDouble(result.planeWidth);
     result.planeHeight = settings.value(QStringLiteral("planeHeight")).toDouble(result.planeHeight);
     result.planeAspectRatio = settings.value(QStringLiteral("planeAspectRatio")).toInt(result.planeAspectRatio);
+    result.flatOutputWidth = settings.value(QStringLiteral("flatOutputWidth")).toInt(result.flatOutputWidth);
     
     // Performance settings
     result.maxEncoderThreads = settings.value(QStringLiteral("maxEncoderThreads")).toInt(result.maxEncoderThreads);

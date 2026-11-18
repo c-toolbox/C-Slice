@@ -2019,11 +2019,12 @@ Kirigami.ApplicationWindow {
                             }
 
                             FormLabel { text: qsTr("Map input onto") }
-                            ComboBox { model: [ "Dome", "Sphere EQR", "Sphere EAC", "Plane" ]; currentIndex: model.indexOf(controller.mappingMode); onActivated: controller.mappingMode = currentText }
+                            ComboBox { model: [ "Dome", "Sphere EQR", "Sphere EAC", "Plane", "Flat" ]; currentIndex: model.indexOf(controller.mappingMode); onActivated: controller.mappingMode = currentText; ToolTip.text: qsTr("Flat renders one output with the input's resolution and aspect ratio, covering the full content."); ToolTip.visible: hovered && controller.mappingMode === "Flat" }
 
                             FormLabel { text: qsTr("Radius") }
                             TextField {
                                 text: controller.surfaceRadius.toFixed(1)
+                                enabled: controller.mappingMode !== "Flat"
                                 inputMethodHints: Qt.ImhFormattedNumbersOnly
                                 placeholderText: qsTr("cm")
                                 onEditingFinished: controller.surfaceRadius = Number(text)
@@ -2035,6 +2036,28 @@ Kirigami.ApplicationWindow {
                                 inputMethodHints: Qt.ImhFormattedNumbersOnly
                                 placeholderText: qsTr("deg")
                                 onEditingFinished: controller.surfaceFov = Number(text)
+                            }
+
+                            FormLabel { text: qsTr("Output width"); visible: controller.mappingMode === "Flat" }
+                            RowLayout {
+                                visible: controller.mappingMode === "Flat"
+                                SpinBox {
+                                    from: 0
+                                    to: 65536
+                                    stepSize: 2
+                                    editable: true
+                                    value: controller.flatOutputWidth
+                                    textFromValue: function(value) { return value === 0 ? qsTr("Input") : value.toString() }
+                                    valueFromText: function(text) { const n = parseInt(text); return isNaN(n) ? 0 : n }
+                                    onValueModified: controller.flatOutputWidth = value
+                                    ToolTip.text: qsTr("Downscale the flat output to this width in pixels, keeping the aspect ratio. 0 (Input) keeps the input resolution; larger values than the input are ignored.")
+                                    ToolTip.visible: hovered
+                                }
+                                FormLabel {
+                                    text: controller.inputWidth > 0
+                                        ? qsTr("Input %1×%2").arg(controller.inputWidth).arg(controller.inputHeight)
+                                        : qsTr("Input size unknown")
+                                }
                             }
 
                             FormLabel { text: qsTr("Rotate"); visible: controller.mappingMode === "Dome" || controller.mappingMode === "Sphere EQR" || controller.mappingMode === "Sphere EAC" }

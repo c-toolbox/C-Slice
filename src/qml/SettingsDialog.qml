@@ -702,7 +702,7 @@ Dialog {
                     ComboBox {
                         id: formatCombo
                         Kirigami.FormData.label: qsTr("Map onto:")
-                        model: [ "Dome", "Sphere EQR", "Sphere EAC", "Plane" ]
+                        model: [ "Dome", "Sphere EQR", "Sphere EAC", "Plane", "Flat" ]
                     }
                     TextField {
                         id: surfaceRadiusField

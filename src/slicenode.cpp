@@ -13,6 +13,7 @@
 #include "sliceimageloader.h"
 #include "slicevideoloader.h"
 #include "slicerenderer.h"
+#include "slicewuffs.h"
 #include "utils/imagesequenceutils.h"
 
 #include <sgct/opengl.h>
@@ -28,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -50,7 +52,8 @@ enum class MappingMode {
     Dome,
     SphereEqr,
     SphereEac,
-    Plane
+    Plane,
+    Flat
 };
 
 enum class ImageErrorBehavior {
@@ -126,6 +129,7 @@ struct SliceJob {
     double planeWidth = 0.0;
     double planeHeight = 0.0;
     std::uint8_t planeAspectRatio = 1;
+    int flatWidth = 0;
     // Encoding used for every output that has no per-output override.
     EncodingSettings encoding;
     // Per-output encoding overrides keyed by output identifier (window name or index),
@@ -577,6 +581,9 @@ MappingMode mappingModeFromString(std::string mode)
     if (mode == "plane") {
         return MappingMode::Plane;
     }
+    if (mode == "flat" || mode == "flat (match input)") {
+        return MappingMode::Flat;
+    }
     return MappingMode::Dome;
 }
 
@@ -606,6 +613,7 @@ CSlice::GridMode gridModeFromMappingMode(MappingMode mode)
         case MappingMode::SphereEqr: return CSlice::GridMode::SphereEqr;
         case MappingMode::SphereEac: return CSlice::GridMode::SphereEac;
         case MappingMode::Plane: return CSlice::GridMode::Plane;
+        case MappingMode::Flat: return CSlice::GridMode::None;
         case MappingMode::Dome:
         default: return CSlice::GridMode::Dome;
     }
@@ -864,6 +872,9 @@ SliceJob parseSliceArguments(const std::vector<std::string> &arguments)
             parsed.planeHeight = std::max(0.0, toDouble(arguments[++i], parsed.planeHeight));
             parsed.planeAspectRatio = static_cast<std::uint8_t>(std::clamp(toInt(arguments[++i], parsed.planeAspectRatio), 0, 2));
         }
+        else if (arg == "-flat-width" && hasValue(arguments, i)) {
+            parsed.flatWidth = std::max(0, toInt(arguments[++i], parsed.flatWidth));
+        }
         else if (arg == "-image-error-behavior" && hasValue(arguments, i)) {
             parsed.imageErrorBehavior = imageErrorBehaviorFromString(arguments[++i]);
         }
@@ -916,9 +927,120 @@ std::string mappingModeString(MappingMode mode)
         case MappingMode::SphereEqr: return "Sphere EQR";
         case MappingMode::SphereEac: return "Sphere EAC";
         case MappingMode::Plane: return "Plane";
+        case MappingMode::Flat: return "Flat";
         case MappingMode::Dome:
         default: return "Dome";
     }
+}
+
+constexpr std::string_view FlatOutputName = "Flat";
+
+// Size of one eye of the left input after stereo layout and ROI, i.e. the content drawn by the screen quad.
+bool flatOutputResolution(const SliceJob &j, int &width, int &height, std::string &error)
+{
+    int inputWidth = 0;
+    int inputHeight = 0;
+    if (j.inputType == SliceInputType::Video) {
+        const CSlice::SliceVideoLoader::Metadata metadata = CSlice::SliceVideoLoader::probeMetadata(j.left);
+        if (!metadata.ok) {
+            error = metadata.error.empty() ? "Could not probe input video" : metadata.error;
+            return false;
+        }
+        inputWidth = metadata.width;
+        inputHeight = metadata.height;
+    }
+    else {
+        CSlice::Wuffs::ImageInfo info;
+        if (!CSlice::Wuffs::readImageInfo(j.left, info, &error)) {
+            if (error.empty()) {
+                error = "Could not read input image header";
+            }
+            return false;
+        }
+        inputWidth = info.width;
+        inputHeight = info.height;
+    }
+    if (inputWidth <= 0 || inputHeight <= 0) {
+        error = "Input has no valid dimensions";
+        return false;
+    }
+
+    double eyeWidth = inputWidth;
+    double eyeHeight = inputHeight;
+    if (j.layerRoiEnabled) {
+        eyeWidth *= j.layerRoi.z;
+        eyeHeight *= j.layerRoi.w;
+    }
+    switch (j.layerStereoMode) {
+        case CSlice::StereoMode::SideBySide:
+            eyeWidth *= 0.5;
+            break;
+        case CSlice::StereoMode::TopBottom:
+            eyeHeight *= 0.5;
+            break;
+        case CSlice::StereoMode::TopBottomFlip:
+            // The shader rotates the eye a quarter turn.
+            std::swap(eyeWidth, eyeHeight);
+            eyeWidth *= 0.5;
+            break;
+        default:
+            break;
+    }
+
+    // Only downscaling is allowed.
+    if (j.flatWidth > 0 && j.flatWidth < eyeWidth) {
+        eyeHeight *= j.flatWidth / eyeWidth;
+        eyeWidth = j.flatWidth;
+    }
+
+    // Even dimensions keep 4:2:0 encoders happy.
+    width = std::max(2, static_cast<int>(std::lround(eyeWidth)) & ~1);
+    height = std::max(2, static_cast<int>(std::lround(eyeHeight)) & ~1);
+    return true;
+}
+
+// A single window whose framebuffer matches the input, so the screen quad covers the full content.
+sgct::config::Cluster buildFlatCluster(int width, int height)
+{
+    constexpr int MaxPreviewWidth = 1280;
+    constexpr int MaxPreviewHeight = 720;
+    const double previewScale = std::min({ 1.0,
+        static_cast<double>(MaxPreviewWidth) / width,
+        static_cast<double>(MaxPreviewHeight) / height });
+
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
+    sgct::config::ProjectionPlane plane;
+    plane.lowerLeft = sgct::vec3(-aspect, -1.f, -2.f);
+    plane.upperLeft = sgct::vec3(-aspect, 1.f, -2.f);
+    plane.upperRight = sgct::vec3(aspect, 1.f, -2.f);
+
+    sgct::config::Viewport viewport;
+    viewport.position = sgct::vec2(0.f, 0.f);
+    viewport.size = sgct::vec2(1.f, 1.f);
+    viewport.projection = plane;
+
+    sgct::config::Window window;
+    window.id = 0;
+    window.name = std::string(FlatOutputName);
+    window.isFullScreen = false;
+    window.pos = sgct::ivec2(0, 0);
+    window.size = sgct::ivec2(
+        std::max(1, static_cast<int>(width * previewScale)),
+        std::max(1, static_cast<int>(height * previewScale)));
+    window.resolution = sgct::ivec2(width, height);
+    window.viewports.push_back(std::move(viewport));
+
+    sgct::config::Node node;
+    node.address = "127.0.0.1";
+    node.port = 20401;
+    node.windows.push_back(std::move(window));
+
+    sgct::config::Cluster cluster;
+    cluster.success = true;
+    cluster.masterAddress = "127.0.0.1";
+    cluster.users.emplace_back();
+    cluster.nodes.push_back(std::move(node));
+    return cluster;
 }
 
 bool clusterHasUser(const sgct::config::Cluster &cluster, std::string_view name)
@@ -1757,22 +1879,35 @@ int CSlice::Node::run(int argc, char **argv)
         std::cout << sgct::helpMessage() << "\n";
         return EXIT_SUCCESS;
     }
-    if (!config.configFilename) {
-        std::cerr << "C-Slice node mode requires an SGCT JSON configuration via --config or -config.\n";
-        return EXIT_FAILURE;
-    }
-
     sgct::config::Cluster cluster;
-    try {
-        cluster = sgct::loadCluster(config.configFilename);
+    if (job.mappingMode == MappingMode::Flat) {
+        int width = 0;
+        int height = 0;
+        std::string error;
+        if (!flatOutputResolution(job, width, height, error)) {
+            reportCriticalError(std::format("Failed to determine flat output size: {}", error), job.left);
+            return EXIT_FAILURE;
+        }
+        std::cout << std::format("Flat output matches input: {}x{}\n", width, height) << std::flush;
+        cluster = buildFlatCluster(width, height);
     }
-    catch (const std::runtime_error &e) {
-        std::cerr << e.what() << "\n";
-        return EXIT_FAILURE;
-    }
-    if (!cluster.success) {
-        std::cerr << "Failed to load SGCT configuration: " << *config.configFilename << "\n";
-        return EXIT_FAILURE;
+    else {
+        if (!config.configFilename) {
+            std::cerr << "C-Slice node mode requires an SGCT JSON configuration via --config or -config.\n";
+            return EXIT_FAILURE;
+        }
+
+        try {
+            cluster = sgct::loadCluster(config.configFilename);
+        }
+        catch (const std::runtime_error &e) {
+            std::cerr << e.what() << "\n";
+            return EXIT_FAILURE;
+        }
+        if (!cluster.success) {
+            std::cerr << "Failed to load SGCT configuration: " << *config.configFilename << "\n";
+            return EXIT_FAILURE;
+        }
     }
     keepOnlyRequestedOutputWindows(cluster);
     ensureSafeViewportUsers(cluster);

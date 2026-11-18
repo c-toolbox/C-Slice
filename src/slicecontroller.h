@@ -85,6 +85,10 @@ class SliceController : public QObject {
     Q_PROPERTY(double planeWidth READ planeWidth WRITE setPlaneWidth NOTIFY layerSettingsChanged)
     Q_PROPERTY(double planeHeight READ planeHeight WRITE setPlaneHeight NOTIFY layerSettingsChanged)
     Q_PROPERTY(int planeAspectRatio READ planeAspectRatio WRITE setPlaneAspectRatio NOTIFY layerSettingsChanged)
+    // Flat mapping output width in pixels; 0 keeps the input width. Height follows the input aspect ratio.
+    Q_PROPERTY(int flatOutputWidth READ flatOutputWidth WRITE setFlatOutputWidth NOTIFY layerSettingsChanged)
+    Q_PROPERTY(int inputWidth READ inputWidth NOTIFY inputSizeChanged)
+    Q_PROPERTY(int inputHeight READ inputHeight NOTIFY inputSizeChanged)
     Q_PROPERTY(QString codec READ codec WRITE setCodec NOTIFY codecChanged)
     Q_PROPERTY(QString preset READ preset WRITE setPreset NOTIFY presetChanged)
     Q_PROPERTY(QString softwarePreset READ softwarePreset WRITE setSoftwarePreset NOTIFY softwarePresetChanged)
@@ -290,6 +294,10 @@ public:
     void setPlaneHeight(double planeHeight);
     int planeAspectRatio() const;
     void setPlaneAspectRatio(int planeAspectRatio);
+    int flatOutputWidth() const;
+    void setFlatOutputWidth(int flatOutputWidth);
+    int inputWidth() const { return m_inputWidth; }
+    int inputHeight() const { return m_inputHeight; }
 
     QString codec() const;
     void setCodec(const QString &codec);
@@ -539,6 +547,7 @@ Q_SIGNALS:
     void surfaceRadiusChanged();
     void surfaceFovChanged();
     void layerSettingsChanged();
+    void inputSizeChanged();
     void codecChanged();
     void presetChanged();
     void softwarePresetChanged();
@@ -618,6 +627,7 @@ private:
     void applyConfigFeatureAvailability(bool warpingAvailable, bool blendMaskAvailable);
     void setSequenceIndexing(bool sequenceIndexing);
     void refreshImageSequenceStatus(bool adoptDetectedRange, bool scanLeft, bool scanRight);
+    void setInputSize(int width, int height);
     void refreshVideoMetadataStatus(bool adoptDetectedRange, bool probeLeft, bool probeRight);
     void applyImageSequenceStatus(int requestId,
         bool adoptDetectedRange,
@@ -743,6 +753,9 @@ private:
     double m_planeWidth = 0.0;
     double m_planeHeight = 0.0;
     int m_planeAspectRatio = 1;
+    int m_flatOutputWidth = 0;
+    int m_inputWidth = 0;
+    int m_inputHeight = 0;
     QString m_codec = QStringLiteral("H264");
     QString m_softwarePreset = QStringLiteral("veryslow");
     QString m_nvencPreset = QStringLiteral("High quality (P6)");
@@ -869,6 +882,7 @@ public:
         double planeWidth = 0.0;
         double planeHeight = 0.0;
         int planeAspectRatio = 1;
+        int flatOutputWidth = 0;
         QString codec;
         QString preset;
         QString softwarePreset;
