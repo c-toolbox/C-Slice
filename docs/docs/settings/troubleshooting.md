@@ -43,8 +43,15 @@ Each run writes everything the node prints to `<output directory>/logs/cslice_no
 - `SlowRead` / `SlowDecode`: a single image took more than 10 seconds to read or decode. The line names the worker, the frame and the file.
 - `DecodeFailed`: an image could not be decoded. The line includes the reason.
 - `Stall no rendered frame for …s`: printed when no frame has been rendered for 30 seconds, followed by `Stall LoaderState/LoaderSource/LoaderSlot` lines. They show what the render thread is waiting for (input frame, readback slot or encoder) and, for each loader slot, which file it has been working on and for how long. A slot stuck in `Decoding` for minutes on one file usually means a hung network read.
+- `ReadTimeout` / `ReadRetry`: a read was blocked for 60 seconds, for example because a network share stopped responding. C-Slice cancels the read and tries the file again, up to 3 attempts in total. If every attempt times out, the frame fails with *Read timed out* and is handled according to the **Image errors** setting (abort, pause or continue).
 
-Set the environment variable `CSLICE_STALL_SECONDS` to change the 30-second stall threshold.
+Set the environment variable `CSLICE_STALL_SECONDS` to change the 30-second stall threshold, and `CSLICE_READ_TIMEOUT_SECONDS` to change the 60-second read timeout (`0` turns read cancellation off). Read cancellation is only available on Windows.
+
+While no frame has been rendered for 30 seconds, the remaining time in the Progress panel shows *unknown, no progress for …* instead of a growing estimate.
+
+### Abort does not stop the node
+
+**Abort** asks the node to stop. If it is still running after 3 seconds, the process is killed. A process that is blocked on an unresponsive network drive cannot always finish exiting. After another 10 seconds C-Slice detaches it and logs its PID, so you can start a new job. The detached process may still be listed in Task Manager, and may keep its output files locked, until the drive responds again. End it there if it does not go away.
 
 ## Video input
 

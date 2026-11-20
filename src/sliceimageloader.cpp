@@ -30,6 +30,22 @@
 
 namespace {
 
+// Asks the OS to cancel the synchronous I/O (CreateFile/ReadFile behind fopen/fread) that
+// the given thread is currently blocked in. Returns true if an operation was cancelled;
+// false when the thread had no pending I/O (e.g. it is decoding) or on other platforms.
+bool cancelPendingThreadIo(std::thread &thread)
+{
+#ifdef _WIN32
+    if (!thread.joinable()) {
+        return false;
+    }
+    return CancelSynchronousIo(static_cast<HANDLE>(thread.native_handle())) != FALSE;
+#else
+    (void)thread;
+    return false;
+#endif
+}
+
 struct VerificationFileSize {
     std::uintmax_t bytes = 0;
     bool known = false;
@@ -819,11 +835,58 @@ void SliceImageLoader::stopWorkers()
         slot->workAvailable.notify_all();
     }
 
+    // A worker blocked on an unresponsive network share would make join() hang forever and
+    // the node could never exit. Keep cancelling its pending I/O (it may move on to the next
+    // blocking call) until it notices `stopping` and returns, for a bounded time.
+    const auto cancelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
+        while (slot->worker.joinable() && !slot->exited && std::chrono::steady_clock::now() < cancelDeadline) {
+            cancelPendingThreadIo(slot->worker);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+
     for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
         if (slot->worker.joinable()) {
             slot->worker.join();
         }
     }
+}
+
+std::vector<std::string> SliceImageLoader::cancelHungReads(double timeoutSeconds)
+{
+    std::vector<std::string> lines;
+    if (timeoutSeconds <= 0.0) {
+        return lines;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto timeout = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(timeoutSeconds));
+    std::lock_guard lock(m_mutex);
+    for (std::size_t i = 0; i < m_loaderSlots.size(); ++i) {
+        LoaderSlot &slot = *m_loaderSlots[i];
+        // Holding the slot mutex keeps the worker from finishing this frame and starting the
+        // next read in between, so the cancel can only hit the read that is actually hung.
+        std::lock_guard slotLock(slot.mutex);
+        if (slot.stopping || slot.state != LoaderSlotState::Decoding) {
+            continue;
+        }
+        if (now - slot.stateSince < timeout || now - slot.lastCancelAt < timeout) {
+            continue;
+        }
+        if (!cancelPendingThreadIo(slot.worker)) {
+            continue; // No pending I/O right now (decoding, or between calls): try next tick.
+        }
+        slot.ioCancelled = true;
+        slot.lastCancelAt = now;
+        const DecodeBuffer &buffer = slot.buffers[1 - slot.decodeBufferIndex];
+        lines.push_back(std::format("ReadTimeout worker {} frame {} blocked {:.0f}s, cancelled read of {}",
+            i,
+            buffer.frameIndex,
+            std::chrono::duration<double>(now - slot.stateSince).count(),
+            buffer.path.string()));
+    }
+    return lines;
 }
 
 void SliceImageLoader::scheduleFrames()
@@ -898,6 +961,11 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
     }
 
     LoaderSlot &slot = *m_loaderSlots[workerIndex];
+    struct ExitFlag {
+        std::atomic<bool> &flag;
+        ~ExitFlag() { flag = true; }
+    } exitFlag{ slot.exited };
+
     while (true) {
         int bufferIndex = -1;
         {
@@ -912,13 +980,43 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             bufferIndex = 1 - slot.decodeBufferIndex;
             slot.state = LoaderSlotState::Decoding;
             slot.stateSince = std::chrono::steady_clock::now();
+            slot.ioCancelled = false;
             slot.buffers[bufferIndex].state = DecodeBuffer::State::Decoding;
         }
 
         DecodeBuffer &buffer = slot.buffers[bufferIndex];
         std::string error;
-        const bool ok = Wuffs::decodeFile(buffer.path, buffer.image, slot.decodeContext, &error);
-        const Wuffs::DecodeContext::Timing timing = slot.decodeContext.lastTiming;
+        bool ok = false;
+        bool timedOut = false;
+        int attempt = 1;
+        Wuffs::DecodeContext::Timing timing;
+        while (true) {
+            error.clear();
+            ok = Wuffs::decodeFile(buffer.path, buffer.image, slot.decodeContext, &error);
+            timing = slot.decodeContext.lastTiming;
+            {
+                std::lock_guard slotLock(slot.mutex);
+                if (slot.stopping) {
+                    return;
+                }
+                timedOut = !ok && slot.ioCancelled;
+                slot.ioCancelled = false;
+                if (!timedOut || attempt >= MaxReadAttempts) {
+                    break;
+                }
+                // Restart the hung-read clock for the retry.
+                slot.stateSince = std::chrono::steady_clock::now();
+            }
+            {
+                std::lock_guard diagnosticsLock(m_diagnosticsMutex);
+                m_logMessages.push_back(std::format("ReadRetry worker {} frame {} attempt {}/{} after cancelled read: {}",
+                    workerIndex, buffer.frameIndex, attempt + 1, MaxReadAttempts, buffer.path.string()));
+            }
+            ++attempt;
+        }
+        if (timedOut) {
+            error = std::format("Read timed out {} times (network share not responding?): '{}'", attempt, buffer.path.string());
+        }
 
         const std::size_t sourceIndex = buffer.sourceIndex;
         const std::size_t sequenceIndex = buffer.sequenceIndex;

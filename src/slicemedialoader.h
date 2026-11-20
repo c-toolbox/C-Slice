@@ -105,6 +105,10 @@ public:
     virtual std::string takeThroughputReport() { return {}; }
     // Multi-line dump of the loader's internal state, used when progress stalls.
     virtual std::vector<std::string> stallDiagnostics() const { return {}; }
+    // Cancels file reads that have been blocked for at least timeoutSeconds (e.g. on an
+    // unresponsive network share) so the worker can retry or report the frame as failed.
+    // Called periodically from the watchdog thread; returns log lines for cancelled reads.
+    virtual std::vector<std::string> cancelHungReads(double /*timeoutSeconds*/) { return {}; }
 };
 
 } // namespace CSlice

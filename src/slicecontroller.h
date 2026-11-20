@@ -654,6 +654,11 @@ private:
     void addFailedFile(const QString &path, const QString &message);
     static QString failedFilePathFromMessage(const QString &message);
     void resetSliceProgress();
+    void createNodeProcess();
+    void onNodeProcessFinished(int exitCode, QProcess::ExitStatus exitStatus);
+    // Detaches a node process that would not die (e.g. stuck on a network drive) so the UI can
+    // start new jobs.
+    void abandonNodeProcess();
     void startSliceRemainingTime();
     void resetSliceRemainingTime();
     void setSliceRemainingTime(const QString &remainingTime);
@@ -787,7 +792,7 @@ private:
     bool m_slicePaused = false;
     QString m_imageErrorBehavior = QStringLiteral("Continue");
     QString m_videoDecodingMode = QStringLiteral("Software");
-    QProcess m_process;
+    QProcess *m_process = nullptr; // Node process; replaced when a hung one is abandoned.
     QFile *m_nodeLogFile = nullptr;
     QString m_nodeLogPartial[2];
     QProcess m_audioMuxProcess;

@@ -12,6 +12,7 @@
 
 #include "slicewuffs.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -72,6 +73,13 @@ public:
     std::vector<std::string> takeLogMessages() override;
     std::string takeThroughputReport() override;
     std::vector<std::string> stallDiagnostics() const override;
+    std::vector<std::string> cancelHungReads(double timeoutSeconds) override;
+
+    // A read blocked longer than this is cancelled (Windows: CancelSynchronousIo) and retried,
+    // up to MaxReadAttempts in total before the frame is reported as failed. Overridable in
+    // the node with the CSLICE_READ_TIMEOUT_SECONDS environment variable.
+    static constexpr double DefaultReadTimeoutSeconds = 60.0;
+    static constexpr int MaxReadAttempts = 3;
 
     // A single file read or decode slower than this is logged as SlowRead/SlowDecode.
     // Heavy (~70 MB) frames over a ~250 MB/s share take 3-8 s per read with 16 loaders in
@@ -152,6 +160,11 @@ private:
         // Diagnostics: when the slot entered its current state, and its decode count.
         std::chrono::steady_clock::time_point stateSince = std::chrono::steady_clock::now();
         std::size_t completedDecodes = 0;
+        // Hung-read handling: set when the watchdog cancelled this worker's blocked I/O.
+        bool ioCancelled = false;
+        std::chrono::steady_clock::time_point lastCancelAt{};
+        // Set when workerLoop() returns, so stopWorkers() knows when to stop cancelling I/O.
+        std::atomic<bool> exited = false;
     };
 
     // Accumulated by worker threads, reported and reset by takeThroughputReport().

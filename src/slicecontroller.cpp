@@ -33,6 +33,7 @@
 #include <QVariantMap>
 #include <QWaitCondition>
 #include <QMetaType>
+#include <QPointer>
 #include <QRandomGenerator>
 
 #include <QLoggingCategory>
@@ -751,8 +752,31 @@ public:
     void updateProgress(int renderedFrames, int totalFrames)
     {
         QMutexLocker locker(&m_mutex);
+        if (renderedFrames != m_renderedFrames) {
+            m_lastProgressAt = QDateTime::currentMSecsSinceEpoch();
+        }
         m_renderedFrames = renderedFrames;
         m_totalFrames = std::max(1, totalFrames);
+        m_progressChanged = true;
+        m_waitCondition.wakeOne();
+    }
+
+    // Paused time counts neither towards the rate nor as a stall.
+    void setPaused(bool paused)
+    {
+        QMutexLocker locker(&m_mutex);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (paused && m_pausedAt == 0) {
+            m_pausedAt = now;
+        }
+        else if (!paused && m_pausedAt != 0) {
+            const qint64 pausedFor = now - m_pausedAt;
+            if (m_startedAt > 0) {
+                m_startedAt += pausedFor;
+            }
+            m_lastProgressAt += pausedFor;
+            m_pausedAt = 0;
+        }
         m_progressChanged = true;
         m_waitCondition.wakeOne();
     }
@@ -800,6 +824,8 @@ protected:
                 m_restartRequested = false;
                 m_progressChanged = false;
                 m_startedAt = QDateTime::currentMSecsSinceEpoch();
+                m_lastProgressAt = m_startedAt;
+                m_pausedAt = 0;
             }
 
             publish(QStringLiteral("Calculating…"));
@@ -807,6 +833,8 @@ protected:
             while (true) {
                 int renderedFrames = 0;
                 qint64 startedAt = 0;
+                qint64 lastProgressAt = 0;
+                bool paused = false;
                 {
                     QMutexLocker locker(&m_mutex);
                     if (!m_stopping && !m_restartRequested && !m_progressChanged && m_running) {
@@ -827,10 +855,16 @@ protected:
                     totalFrames = std::max(1, m_totalFrames);
                     mode = m_mode;
                     startedAt = m_startedAt;
+                    lastProgressAt = m_lastProgressAt;
+                    paused = m_pausedAt != 0;
                     m_progressChanged = false;
                 }
 
-                publishEstimate(renderedFrames, totalFrames, startedAt, mode);
+                if (paused) {
+                    publish(QStringLiteral("paused"));
+                    continue;
+                }
+                publishEstimate(renderedFrames, totalFrames, startedAt, lastProgressAt, mode);
             }
         }
     }
@@ -844,14 +878,23 @@ private:
         }
     }
 
-    void publishEstimate(int renderedFrames, int totalFrames, qint64 startedAt, Mode mode)
+    void publishEstimate(int renderedFrames, int totalFrames, qint64 startedAt, qint64 lastProgressAt, Mode mode)
     {
         if (startedAt <= 0) {
             return;
         }
 
         Q_UNUSED(mode)
-        const qint64 elapsedMs = std::max<qint64>(0, QDateTime::currentMSecsSinceEpoch() - startedAt);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        // Without new frames for a while (e.g. a read hanging on a network drive) the
+        // elapsed/progress extrapolation only keeps growing, so report the stall instead.
+        const qint64 stalledMs = lastProgressAt > 0 ? now - lastProgressAt : 0;
+        if (stalledMs >= StallThresholdMs) {
+            publish(QStringLiteral("unknown, no progress for %1").arg(secondsToEstimate(stalledMs / 1000)));
+            return;
+        }
+
+        const qint64 elapsedMs = std::max<qint64>(0, now - startedAt);
         const qint64 minimumElapsedMs = 1000;
         if (elapsedMs < minimumElapsedMs) {
             publish(QStringLiteral("Calculating…"));
@@ -887,8 +930,12 @@ private:
     bool m_progressChanged = false;
     int m_renderedFrames = 0;
     qint64 m_startedAt = 0;
+    qint64 m_lastProgressAt = 0;
+    qint64 m_pausedAt = 0;
     int m_totalFrames = 0;
     Mode m_mode = Mode::Render;
+    // Matches the node's default stall report threshold (CSLICE_STALL_SECONDS).
+    static constexpr qint64 StallThresholdMs = 30000;
 };
 
 QVariantMap sequenceResultToMap(const ImageSequenceScanResult &sequence)
@@ -1333,59 +1380,7 @@ SliceController::SliceController(QObject *parent)
     SliceSettings::self()->load();
     applyApplicationSettings();
 
-    connect(&m_process, &QProcess::readyReadStandardOutput, this, [this]() {
-        const QString chunk = QString::fromLocal8Bit(m_process.readAllStandardOutput());
-        writeNodeLog(0, chunk);
-        handleProcessStdout(chunk);
-    });
-    connect(&m_process, &QProcess::readyReadStandardError, this, [this]() {
-        const QString chunk = QString::fromLocal8Bit(m_process.readAllStandardError());
-        writeNodeLog(1, chunk);
-        handleProcessStderr(chunk);
-    });
-    connect(&m_process, &QProcess::started, this, [this]() {
-        appendLog(QStringLiteral("Started C-Slice node process."));
-        updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"),
-            m_verifyingSlice ? QStringLiteral("Verifying image headers.") : QStringLiteral("Processing media frames on the virtual dome."));
-        Q_EMIT runningChanged();
-    });
-    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        appendLog(QStringLiteral("Process error: %1").arg(m_process.errorString()));
-        Q_EMIT runningChanged();
-    });
-    connect(&m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-            if (exitStatus == QProcess::NormalExit && exitCode == 0 && !m_verifyingSlice) {
-                writeCopyManifest();
-            }
-            m_pendingCopyManifest = QJsonObject();
-            handleProcessFinish();
-
-            if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
-                updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
-                    m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
-            }
-            if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
-                updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
-                    m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
-            }
-        else if (m_sliceTotalFrames > 0 && m_lastSliceError.isEmpty()) {
-                updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime, QStringLiteral("Stopped."));
-            }
-            appendLog(QStringLiteral("C-Slice node finished with exit code %1 (%2).")
-                .arg(exitCode)
-                .arg(exitStatus == QProcess::NormalExit ? QStringLiteral("normal") : QStringLiteral("crashed")));
-            closeNodeLogFile(QStringLiteral("Node finished with exit code %1 (%2).")
-                .arg(exitCode)
-                .arg(exitStatus == QProcess::NormalExit ? QStringLiteral("normal") : QStringLiteral("crashed")));
-            if (m_slicePaused) {
-                m_slicePaused = false;
-                Q_EMIT slicePausedChanged();
-            }
-            if (exitStatus == QProcess::NormalExit && exitCode == 0) {
-                setSliceRemainingTime(QStringLiteral("00:00:00"));
-            }
-            Q_EMIT runningChanged();
-        });
+    createNodeProcess();
 
     connect(&m_audioMuxProcess, &QProcess::readyReadStandardOutput, this, [this]() {
         appendLog(QString::fromLocal8Bit(m_audioMuxProcess.readAllStandardOutput()).trimmed());
@@ -1421,6 +1416,90 @@ SliceController::~SliceController()
     if (m_videoMetadataThread) {
         m_videoMetadataThread->stop();
     }
+}
+
+void SliceController::createNodeProcess()
+{
+    m_process = new QProcess(this);
+    connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
+        const QString chunk = QString::fromLocal8Bit(m_process->readAllStandardOutput());
+        writeNodeLog(0, chunk);
+        handleProcessStdout(chunk);
+    });
+    connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
+        const QString chunk = QString::fromLocal8Bit(m_process->readAllStandardError());
+        writeNodeLog(1, chunk);
+        handleProcessStderr(chunk);
+    });
+    connect(m_process, &QProcess::started, this, [this]() {
+        appendLog(QStringLiteral("Started C-Slice node process."));
+        updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"),
+            m_verifyingSlice ? QStringLiteral("Verifying image headers.") : QStringLiteral("Processing media frames on the virtual dome."));
+        Q_EMIT runningChanged();
+    });
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+        appendLog(QStringLiteral("Process error: %1").arg(m_process->errorString()));
+        Q_EMIT runningChanged();
+    });
+    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &SliceController::onNodeProcessFinished);
+}
+
+void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
+{
+    if (exitStatus == QProcess::NormalExit && exitCode == 0 && !m_verifyingSlice) {
+        writeCopyManifest();
+    }
+    m_pendingCopyManifest = QJsonObject();
+    handleProcessFinish();
+
+    if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
+        updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
+            m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
+    }
+    if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
+        updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
+            m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
+    }
+    else if (m_sliceTotalFrames > 0 && m_lastSliceError.isEmpty()) {
+        updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime, QStringLiteral("Stopped."));
+    }
+    appendLog(QStringLiteral("C-Slice node finished with exit code %1 (%2).")
+        .arg(exitCode)
+        .arg(exitStatus == QProcess::NormalExit ? QStringLiteral("normal") : QStringLiteral("crashed")));
+    closeNodeLogFile(QStringLiteral("Node finished with exit code %1 (%2).")
+        .arg(exitCode)
+        .arg(exitStatus == QProcess::NormalExit ? QStringLiteral("normal") : QStringLiteral("crashed")));
+    if (m_slicePaused) {
+        m_slicePaused = false;
+        Q_EMIT slicePausedChanged();
+    }
+    if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+        setSliceRemainingTime(QStringLiteral("00:00:00"));
+    }
+    Q_EMIT runningChanged();
+}
+
+void SliceController::abandonNodeProcess()
+{
+    QProcess *stuck = m_process;
+    if (!stuck || stuck->state() == QProcess::NotRunning) {
+        return;
+    }
+    const qint64 pid = stuck->processId();
+    appendLog(QStringLiteral("C-Slice node process (PID %1) did not exit after being killed. It is most likely blocked "
+                             "on an unresponsive network drive. It has been detached so a new job can be started; "
+                             "end it in Task Manager if it is still listed once the drive responds again. "
+                             "Its output files may stay locked until then.").arg(pid));
+
+    // Stop listening to the old process and let it go. It is parentless and only deleted if it
+    // eventually exits: destroying a running QProcess would block the UI in waitForFinished().
+    stuck->disconnect(this);
+    stuck->setParent(nullptr);
+    connect(stuck, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), stuck, &QObject::deleteLater);
+
+    createNodeProcess();
+    onNodeProcessFinished(-1, QProcess::CrashExit);
+    resetSliceRemainingTime();
 }
 
 void SliceController::handleProcessStderr(const QString &chunk)
@@ -2909,7 +2988,7 @@ QStringList SliceController::outputContainerSuffixes() const
     return outputContainerSuffixesForCodec(m_codec);
 }
 
-bool SliceController::running() const { return m_process.state() != QProcess::NotRunning; }
+bool SliceController::running() const { return m_process && m_process->state() != QProcess::NotRunning; }
 bool SliceController::slicePaused() const { return m_slicePaused; }
 QString SliceController::imageErrorBehavior() const { return m_imageErrorBehavior; }
 void SliceController::setImageErrorBehavior(const QString &imageErrorBehavior)
@@ -3391,11 +3470,11 @@ void SliceController::verifySliceInputs()
         .arg(quoteArgument(QCoreApplication::applicationFilePath()), arguments.join(QLatin1Char(' '))));
     openNodeLogFile(QStringLiteral("verify"), arguments);
 
-    m_process.setProgram(QCoreApplication::applicationFilePath());
-    m_process.setArguments(arguments);
-    m_process.setWorkingDirectory(QCoreApplication::applicationDirPath());
-    m_process.setProcessChannelMode(QProcess::SeparateChannels);
-    m_process.start();
+    m_process->setProgram(QCoreApplication::applicationFilePath());
+    m_process->setArguments(arguments);
+    m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
+    m_process->setProcessChannelMode(QProcess::SeparateChannels);
+    m_process->start();
 }
 
 QStringList SliceController::buildAudioMuxArguments(const QString &outputFile, int channelCount, int globalVolume, const QVariantList &channels, QString *error) const
@@ -3606,11 +3685,11 @@ void SliceController::launchSlice()
         .arg(quoteArgument(QCoreApplication::applicationFilePath()), arguments.join(QLatin1Char(' '))));
     openNodeLogFile(QStringLiteral("slice"), arguments);
 
-    m_process.setProgram(QCoreApplication::applicationFilePath());
-    m_process.setArguments(arguments);
-    m_process.setWorkingDirectory(QCoreApplication::applicationDirPath());
-    m_process.setProcessChannelMode(QProcess::SeparateChannels);
-    m_process.start();
+    m_process->setProgram(QCoreApplication::applicationFilePath());
+    m_process->setArguments(arguments);
+    m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
+    m_process->setProcessChannelMode(QProcess::SeparateChannels);
+    m_process->start();
 }
 
 void SliceController::pauseSlice()
@@ -3618,9 +3697,12 @@ void SliceController::pauseSlice()
     if (!running() || m_slicePaused) {
         return;
     }
-    m_process.write("pause\n");
-    m_process.waitForBytesWritten(100);
+    m_process->write("pause\n");
+    m_process->waitForBytesWritten(100);
     m_slicePaused = true;
+    if (m_sliceEstimateThread) {
+        m_sliceEstimateThread->setPaused(true);
+    }
     appendLog(QStringLiteral("Pausing C-Slice node process."));
     updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime, QStringLiteral("Paused."));
     Q_EMIT slicePausedChanged();
@@ -3631,9 +3713,12 @@ void SliceController::resumeSlice()
     if (!running() || !m_slicePaused) {
         return;
     }
-    m_process.write("resume\n");
-    m_process.waitForBytesWritten(100);
+    m_process->write("resume\n");
+    m_process->waitForBytesWritten(100);
     m_slicePaused = false;
+    if (m_sliceEstimateThread) {
+        m_sliceEstimateThread->setPaused(false);
+    }
     appendLog(QStringLiteral("Resuming C-Slice node process."));
     updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime, QStringLiteral("Resuming."));
     Q_EMIT slicePausedChanged();
@@ -3645,12 +3730,29 @@ void SliceController::abortSlice()
         return;
     }
     appendLog(QStringLiteral("Aborting C-Slice node process."));
-    m_process.terminate();
-    QTimer::singleShot(3000, this, [this]() {
-        if (running()) {
-            appendLog(QStringLiteral("Node did not exit after terminate; killing process."));
-            m_process.kill();
+    // The node reads commands from stdin; WM_CLOSE (terminate) covers older nodes.
+    m_process->write("abort\n");
+    m_process->terminate();
+
+    // Escalate on the same process only: the user may already have started a new one.
+    const QPointer<QProcess> process = m_process;
+    const qint64 pid = m_process->processId();
+    const auto stillRunning = [this, process, pid]() {
+        return process && process == m_process && process->state() != QProcess::NotRunning && process->processId() == pid;
+    };
+    QTimer::singleShot(3000, this, [this, stillRunning]() {
+        if (!stillRunning()) {
+            return;
         }
+        appendLog(QStringLiteral("Node did not exit after terminate; killing process."));
+        m_process->kill();
+        // A process blocked in network I/O cannot finish terminating until the I/O completes,
+        // which can take very long. Don't let that keep the UI in the running state.
+        QTimer::singleShot(10000, this, [this, stillRunning]() {
+            if (stillRunning()) {
+                abandonNodeProcess();
+            }
+        });
     });
 }
 

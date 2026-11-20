@@ -176,6 +176,7 @@ std::vector<CSlice::SliceRenderer::WarpWindowConfig> warpWindowConfigs;
 //   SlowRead/SlowDecode/DecodeFailed ... as queued by the loader workers
 //   Stall ... + LoaderState/LoaderSource/LoaderSlot lines when no frame has been
 //   rendered for StallSeconds (repeated every StallRepeatSeconds while stalled)
+//   ReadTimeout ... when a loader read blocked for ReadTimeoutSeconds was cancelled
 // ---------------------------------------------------------------------------------------
 namespace diagnostics {
 
@@ -193,6 +194,8 @@ constexpr double ThroughputIntervalSeconds = 10.0;
 // Overridable with the CSLICE_STALL_SECONDS environment variable (e.g. for testing).
 double StallSeconds = 30.0;
 constexpr double StallRepeatSeconds = 60.0;
+// Overridable with the CSLICE_READ_TIMEOUT_SECONDS environment variable (0 disables).
+double ReadTimeoutSeconds = CSlice::SliceImageLoader::DefaultReadTimeoutSeconds;
 
 std::atomic<int> phase = static_cast<int>(Phase::Starting);
 std::atomic<std::int64_t> phaseSinceMs = 0;
@@ -251,6 +254,9 @@ void run()
         const Clock::time_point now = Clock::now();
         const auto secondsSince = [now](Clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
 
+        for (const std::string &message : sliceLoader->cancelHungReads(ReadTimeoutSeconds)) {
+            printLine(message);
+        }
         for (const std::string &message : sliceLoader->takeLogMessages()) {
             printLine(message);
         }
@@ -305,8 +311,13 @@ void start()
     if (overrideOk && stallOverride > 0.0) {
         StallSeconds = stallOverride;
     }
-    printLine(std::format("Diagnostics: throughput every {:.0f}s, stall report after {:.0f}s without a rendered frame, slow read/decode threshold {:.0f} ms",
-        ThroughputIntervalSeconds, StallSeconds, CSlice::SliceImageLoader::SlowOperationMs));
+    const double readTimeoutOverride = qEnvironmentVariable("CSLICE_READ_TIMEOUT_SECONDS").toDouble(&overrideOk);
+    if (overrideOk && readTimeoutOverride >= 0.0) {
+        ReadTimeoutSeconds = readTimeoutOverride;
+    }
+    printLine(std::format("Diagnostics: throughput every {:.0f}s, stall report after {:.0f}s without a rendered frame, slow read/decode threshold {:.0f} ms, read timeout {:.0f}s x {} attempts",
+        ThroughputIntervalSeconds, StallSeconds, CSlice::SliceImageLoader::SlowOperationMs,
+        ReadTimeoutSeconds, CSlice::SliceImageLoader::MaxReadAttempts));
     phaseSinceMs = nowMs();
     thread = std::thread(run);
 }
