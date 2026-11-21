@@ -12,7 +12,7 @@ A slice produces one output per SGCT window (for example `Node1` … `Node6`), a
 1. When a slice finishes successfully, C-Slice writes a **copy manifest** named `<output name>.c-opy.json` into the output directory. It lists every enabled output, the folder it was written to and which files belong to it.
 2. C-Opy opens the manifest, looks up the destinations for each output and runs one `robocopy` per output and destination.
 
-To open every finished slice in C-Opy automatically, enable **Preferences → After slicing: Open outputs in C-Opy**. This also works for jobs run from the internal queue or C-Job. Only one C-Opy window runs at a time, so manifests from later slices open in the existing window and replace the previous selection.
+To open every finished slice in C-Opy automatically, enable **Preferences → After slicing: Open outputs in C-Opy**. This also works for jobs run from the internal queue or C-Job. Only one C-Opy window runs at a time, so manifests from later slices open in the existing window and are added to the sources already there.
 
 Verification runs and runs without encoding produce no files, so they write no manifest.
 
@@ -22,7 +22,7 @@ The window walks you through five steps, top to bottom:
 
 1. **What to copy**: **Open file…**, **Open folder…** or **Open C-Slice manifest…**. The chosen kind stays highlighted. You can also drop files, folders or manifests on the drop zone below the buttons (or anywhere on the window), or pass it on the command line (`C-Opy.exe show.c-opy.json` or `C-Opy.exe D:\Media\show`). C-Slice sends its manifests here by itself when **Open outputs in C-Opy** is on.
 
-   Opening a new selection replaces the previous sources, rebuilds **Destinations** (step 3), and clears **Check the nodes** (step 4). Files or manifests selected together stay together. The selected cluster's destination rules and existing copy tasks are kept. An invalid selection leaves the current lists intact.
+   Opening files, folders or manifests adds them to the sources already open; one that is already open is not added twice. **Clear all** removes every source that is not copying, together with its finished copies, and clears **Check the nodes** (step 4). The selected cluster's destination rules are kept. An invalid selection leaves the current lists intact.
    - A **file** is copied to every node of the cluster with the *single files* robocopy profile (default **Large files**).
    - A **folder** is mirrored to every node of the cluster with the *folders* profile (default **Many small files**); choose the profiles under **Settings → Robocopy**.
    - A **manifest** copies each output to its own node. Movie outputs use the single files profile, image sequences the folders profile.

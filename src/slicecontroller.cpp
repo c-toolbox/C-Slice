@@ -886,6 +886,13 @@ private:
 
         Q_UNUSED(mode)
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        // Every frame is rendered: no new frames while the output is finalized is no stall.
+        const double progressFraction = std::clamp(renderedFrames / static_cast<double>(totalFrames), 0.0, 1.0);
+        if (progressFraction >= 0.999) {
+            publish(QStringLiteral("00:00:00"));
+            return;
+        }
+
         // Without new frames for a while (e.g. a read hanging on a network drive) the
         // elapsed/progress extrapolation only keeps growing, so report the stall instead.
         const qint64 stalledMs = lastProgressAt > 0 ? now - lastProgressAt : 0;
@@ -898,12 +905,6 @@ private:
         const qint64 minimumElapsedMs = 1000;
         if (elapsedMs < minimumElapsedMs) {
             publish(QStringLiteral("Calculating…"));
-            return;
-        }
-
-        const double progressFraction = std::clamp(renderedFrames / static_cast<double>(totalFrames), 0.0, 1.0);
-        if (progressFraction >= 0.999) {
-            publish(QStringLiteral("00:00:00"));
             return;
         }
         if (progressFraction <= 0.0) {
@@ -1248,7 +1249,10 @@ SliceController::SliceController(QObject *parent)
 {
     m_sliceEstimateThread = new SliceEstimateThread([this](const QString &estimate) {
         QMetaObject::invokeMethod(this, [this, estimate]() {
-            setSliceRemainingTime(estimate);
+            // Without this, an estimate (e.g. "no progress for …") could follow "Completed.".
+            if (!m_sliceEstimateStopped) {
+                setSliceRemainingTime(estimate);
+            }
         }, Qt::QueuedConnection);
     }, this);
     m_sliceEstimateThread->start();
@@ -1473,8 +1477,11 @@ void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus e
         m_slicePaused = false;
         Q_EMIT slicePausedChanged();
     }
+    // The node is gone: the estimate must not keep counting (e.g. as "no progress for …").
     if (exitStatus == QProcess::NormalExit && exitCode == 0) {
-        setSliceRemainingTime(QStringLiteral("00:00:00"));
+        finishSliceRemainingTime(QStringLiteral("00:00:00"));
+    } else {
+        finishSliceRemainingTime(m_sliceRemainingTime.startsWith(QStringLiteral("unknown")) ? QString() : m_sliceRemainingTime);
     }
     Q_EMIT runningChanged();
 }
@@ -4470,6 +4477,7 @@ void SliceController::handleProcessOutputLine(const QString &line)
     }
 
     if (trimmed == QStringLiteral("Verification complete")) {
+        finishSliceRemainingTime(QStringLiteral("00:00:00"));
         updateSliceProgress(m_sliceTotalFrames,
             m_sliceTotalFrames,
             m_sliceTotalFrames,
@@ -4542,6 +4550,9 @@ void SliceController::handleProcessOutputLine(const QString &line)
     }
 
     if (trimmed == QStringLiteral("Done") || trimmed == QStringLiteral("All done")) {
+        // The node stops rendering (also after a fatal encoding error); finalizing the output
+        // is not counted down, nor reported as a stall.
+        finishSliceRemainingTime(allSliceFramesRendered() ? QStringLiteral("00:00:00") : QString());
         updateSliceProgress(m_sliceLoadedFrames,
             m_sliceRenderedFrames,
             m_sliceTotalFrames,
@@ -4553,6 +4564,7 @@ void SliceController::handleProcessOutputLine(const QString &line)
     }
 
     if (trimmed.startsWith(QStringLiteral("Exporting took"))) {
+        finishSliceRemainingTime(allSliceFramesRendered() ? QStringLiteral("00:00:00") : QString());
         updateSliceProgress(m_sliceLoadedFrames,
             m_sliceRenderedFrames,
             m_sliceTotalFrames,
@@ -4582,15 +4594,27 @@ void SliceController::startSliceRemainingTime()
     if (!m_sliceEstimateThread) {
         return;
     }
+    m_sliceEstimateStopped = false;
     m_sliceEstimateThread->startEstimate(totalFrames, m_verifyingSlice ? SliceEstimateThread::Mode::Verify : SliceEstimateThread::Mode::Render);
+}
+
+void SliceController::finishSliceRemainingTime(const QString &finalText)
+{
+    m_sliceEstimateStopped = true;
+    if (m_sliceEstimateThread) {
+        m_sliceEstimateThread->resetEstimate();
+    }
+    setSliceRemainingTime(finalText);
 }
 
 void SliceController::resetSliceRemainingTime()
 {
-    setSliceRemainingTime(QString());
-    if (m_sliceEstimateThread) {
-        m_sliceEstimateThread->resetEstimate();
-    }
+    finishSliceRemainingTime(QString());
+}
+
+bool SliceController::allSliceFramesRendered() const
+{
+    return m_sliceTotalFrames > 0 && m_sliceRenderedFrames >= m_sliceTotalFrames;
 }
 
 void SliceController::setSliceRemainingTime(const QString &remainingTime)

@@ -1334,7 +1334,7 @@ bool COpyController::openPath(const QString &pathOrUrl)
 
 bool COpyController::openPaths(const QStringList &paths, const QString &mode)
 {
-    // Keep the delete guard until the worker has finished touching the old destinations.
+    // A source added now could be one that is being deleted.
     if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
             return target.action == QStringLiteral("deleting");
         })) {
@@ -1342,7 +1342,6 @@ bool COpyController::openPaths(const QStringList &paths, const QString &mode)
         return false;
     }
 
-    QSet<int> selected;
     bool opened = false;
     for (const QString &path : paths) {
         const QFileInfo info(localPathFromInput(path));
@@ -1359,36 +1358,53 @@ bool COpyController::openPaths(const QStringList &paths, const QString &mode)
                 continue;
             }
         }
+        // Added to the sources already open; an already-open source stays as it is.
         const bool success = isManifest ? loadManifest(path) : addSource(path);
         opened |= success;
-        if (!success) {
-            continue;
-        }
-        for (const Manifest &manifest : std::as_const(m_manifests)) {
-            if (!manifest.queued && (manifest.kind == SourceKind::Manifest) == isManifest && QFileInfo(manifest.path) == info) {
-                selected.insert(manifest.id);
-                setSourceMode(manifest.kind == SourceKind::Manifest ? QStringLiteral("manifest")
-                    : manifest.kind == SourceKind::Folder           ? QStringLiteral("folder")
-                                                                   : QStringLiteral("file"));
-            }
+        if (success) {
+            setSourceMode(isManifest ? QStringLiteral("manifest") : info.isDir() ? QStringLiteral("folder") : QStringLiteral("file"));
         }
     }
-    // Invalid inputs and cluster imports alone do not replace the current selection.
-    if (selected.isEmpty()) {
-        return opened;
+    return opened;
+}
+
+void COpyController::clearSources()
+{
+    // Keep the delete guard until the worker has finished touching the old destinations.
+    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
+            return target.action == QStringLiteral("deleting");
+        })) {
+        appendLog(QStringLiteral("Deleting is still running; clear the sources when it has finished."));
+        return;
     }
 
-    // Copy tasks own their source/destination data and keep running in step 5.
-    m_manifests.removeIf([&selected](const Manifest &manifest) { return !selected.contains(manifest.id); });
-    m_disabledCopies.clear();
+    // Sources that are still copying stay, together with their tasks.
+    QSet<int> removed;
+    m_manifests.removeIf([this, &removed](const Manifest &manifest) {
+        if (manifestBusy(manifest.id)) {
+            return false;
+        }
+        removed.insert(manifest.id);
+        return true;
+    });
+    m_tasks.removeIf([&removed](const CopyTask &task) { return removed.contains(task.manifestId); });
+    m_disabledCopies.removeIf([&removed](const QString &key) {
+        return removed.contains(key.section(QLatin1Char('\n'), 0, 0).toInt());
+    });
     // Old checks may finish later; target IDs are never reused and their results are ignored.
     m_targetsCancelled->store(true);
     m_targetsCancelled = std::make_shared<std::atomic_bool>(false);
     m_targets.clear();
+    if (m_manifests.isEmpty()) {
+        setSourceMode(QString());
+        appendLog(QStringLiteral("Cleared all sources."));
+    } else {
+        appendLog(QStringLiteral("Cleared the sources; %1 still copying are kept.").arg(m_manifests.size()));
+    }
     Q_EMIT manifestsChanged();
     Q_EMIT destinationsChanged();
     Q_EMIT targetsChanged();
-    return opened;
+    scheduleTasksChanged();
 }
 
 bool COpyController::addSource(const QString &pathOrUrl)

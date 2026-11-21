@@ -660,7 +660,10 @@ private:
     // start new jobs.
     void abandonNodeProcess();
     void startSliceRemainingTime();
+    // Stops the estimate when the node is done (or gone) and shows finalText from then on.
+    void finishSliceRemainingTime(const QString &finalText);
     void resetSliceRemainingTime();
+    bool allSliceFramesRendered() const;
     void setSliceRemainingTime(const QString &remainingTime);
     void updateSliceProgress(int loadedFrames, int renderedFrames, int totalFrames, int currentFrame, const QString &elapsedTime, const QString &status);
     int expectedSliceFrameCount() const;
@@ -825,6 +828,8 @@ private:
     int m_sliceCurrentFrame = 0;
     QString m_sliceElapsedTime;
     QString m_sliceRemainingTime;
+    // Set when no estimate runs; estimates still queued from the thread are then dropped.
+    bool m_sliceEstimateStopped = true;
     QString m_sliceProgressStatus;
     QString m_sliceProgressAction = QStringLiteral("Encoded");
     QStringList m_sliceCriticalErrors;

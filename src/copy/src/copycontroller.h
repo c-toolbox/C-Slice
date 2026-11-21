@@ -236,10 +236,13 @@ public:
     // Empty accountName: the cluster uses the default account.
     Q_INVOKABLE void setClusterAccount(const QString &clusterName, const QString &accountName);
 
-    // Opens a fresh selection, replacing the source preview and clearing the previous checks.
-    // An empty mode detects manifests and clusters; "file" and "manifest" match the dialogs.
+    // Adds to the sources already open; a source that is already open is kept as it is.
+    // Refused while deleting. An empty mode detects manifests and clusters; "file" and "manifest" match the dialogs.
     Q_INVOKABLE bool openPaths(const QStringList &paths, const QString &mode = QString());
     Q_INVOKABLE bool openPath(const QString &pathOrUrl);
+    // Removes every source that is not copying, with its finished or pending tasks, and
+    // clears the checks. Refused while deleting.
+    Q_INVOKABLE void clearSources();
     // Low-level additions used to assemble a selection without replacing its other sources.
     Q_INVOKABLE bool loadManifest(const QString &pathOrUrl);
     // Adds a file or folder that is copied to every node of the cluster.

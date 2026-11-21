@@ -621,6 +621,15 @@ Kirigami.ApplicationWindow {
                                 }
                             }
                             Item { Layout.fillWidth: true }
+                            Button {
+                                text: qsTr("Clear all")
+                                icon.name: "edit-clear-list"
+                                icon.color: Kirigami.Theme.textColor
+                                enabled: controller.manifests.length > 0
+                                onClicked: controller.clearSources()
+                                ToolTip.text: qsTr("Remove all sources that are not copying")
+                                ToolTip.visible: hovered
+                            }
                         }
 
                         Label {

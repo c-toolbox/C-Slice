@@ -182,7 +182,7 @@ private Q_SLOTS:
         QCOMPARE(controller.copiedBytes(), 2 * qint64(sizeof("changed contents") - 1));
     }
 
-    void openingSelectionReplacesPreviewAndChecks_data()
+    void openingAppendsAndClearAllResets_data()
     {
         QTest::addColumn<QString>("kind");
         QTest::addColumn<QString>("mode");
@@ -194,7 +194,7 @@ private Q_SLOTS:
         }
     }
 
-    void openingSelectionReplacesPreviewAndChecks()
+    void openingAppendsAndClearAllResets()
     {
         QFETCH(QString, kind);
         QFETCH(QString, mode);
@@ -226,14 +226,23 @@ private Q_SLOTS:
                 { "outputs", QJsonArray { QJsonObject { { "identifier", "new-output" }, { "sourceDirectory", path("new-source") } } } },
             }).toJson());
         }
+        const int checkedTargets = controller.targets().size();
         QVERIFY(controller.openPaths({ QUrl::fromLocalFile(next).toString() }, mode));
-        QCOMPARE(controller.manifests().size(), 1);
+        // Appended: the first manifest, its disabled copy and its checks stay.
+        QCOMPARE(controller.manifests().size(), 2);
         QCOMPARE(controller.sourceMode(), kind);
         QCOMPARE(controller.currentPreset(), QString("test-cluster"));
         QVERIFY(!controller.presetModified());
-        QCOMPARE(controller.plannedCopies().size(), 1);
+        QCOMPARE(controller.plannedCopies().size(), 2);
         QCOMPARE(readyCopies(controller), 1);
-        QVERIFY(controller.plannedCopies().first().toMap().value("identifier").toString().startsWith("new"));
+        QVERIFY(controller.plannedCopies().last().toMap().value("identifier").toString().startsWith("new"));
+        QCOMPARE(controller.targets().size(), checkedTargets);
+        QVERIFY(controller.targetsStale());
+
+        controller.clearSources();
+        QVERIFY(controller.manifests().isEmpty());
+        QVERIFY(controller.plannedCopies().isEmpty());
+        QVERIFY(controller.sourceMode().isEmpty());
         for (const QVariant &rule : controller.destinations()) {
             QVERIFY(rule.toMap().value("identifier").toString() != "output");
         }
@@ -241,21 +250,28 @@ private Q_SLOTS:
         QVERIFY(controller.checkedNodes().isEmpty());
         QVERIFY(!controller.targetsBusy());
         QVERIFY(!controller.targetsStale());
+
+        QVERIFY(controller.openPaths({ QUrl::fromLocalFile(next).toString() }, mode));
+        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(readyCopies(controller), 1);
         controller.checkTargets();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
         QCOMPARE(controller.targets().size(), kind == "manifest" ? 1 : 2);
     }
 
-    void openingBatchAndReopeningClearsChecksButInvalidInputKeepsSelection()
+    void openingBatchAppendsAndInvalidInputKeepsSelection()
     {
         writeFile(path("old/old.txt"), "old");
         writeFile(path("new/a.txt"), "a");
         writeFile(path("new/b.txt"), "b");
         COpyController controller;
         QVERIFY(controller.openPath(path("old")));
-        // Replace the selection while its check still has a queued completion.
+        // Clear the selection while its check still has a queued completion.
         controller.checkTargets();
         QVERIFY(controller.targetsBusy());
+        controller.clearSources();
+        QVERIFY(controller.manifests().isEmpty());
+        QVERIFY(controller.targets().isEmpty());
         QVERIFY(controller.openPaths({ path("new/a.txt"), path("missing"), path("new/b.txt") }, "file"));
         QCOMPARE(controller.manifests().size(), 2);
         QVERIFY(controller.targets().isEmpty());
@@ -273,23 +289,25 @@ private Q_SLOTS:
         QVERIFY(!controller.openPaths({ path("invalid.json") }, "manifest"));
         QCOMPARE(controller.targets().size(), 2);
 
-        // An already-open file is still a fresh selection and clears the previous check.
+        // An already-open file is kept once, and its check stays.
         QVERIFY(controller.openPath(path("new/a.txt")));
-        QCOMPARE(controller.manifests().size(), 1);
-        QVERIFY(controller.targets().isEmpty());
+        QCOMPARE(controller.manifests().size(), 2);
+        QCOMPARE(controller.targets().size(), 2);
 
-        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"remote"}})");
+        // Importing a cluster adds no source.
+        writeFile(path("cluster.json"), R"({"clusters":[{"name":"test-cluster","nodes":{"*":"remote"}}]})");
         QVERIFY(controller.openPath(path("cluster.json")));
-        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(controller.manifests().size(), 2);
 
-        // The same JSON can be opened as a manifest or chosen as a file to copy.
+        // The same JSON can be opened as a manifest and chosen as a file to copy.
         const QString json = manifest();
         QVERIFY(controller.openPath(json));
+        QCOMPARE(controller.manifests().size(), 3);
         QVERIFY(controller.openPaths({ json }, "file"));
-        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(controller.manifests().size(), 4);
         QCOMPARE(controller.sourceMode(), QString("file"));
         QVERIFY(controller.openPath(json));
-        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(controller.manifests().size(), 4);
         QCOMPARE(controller.sourceMode(), QString("manifest"));
     }
 
@@ -304,13 +322,18 @@ private Q_SLOTS:
         QVERIFY(controller.running());
         QCOMPARE(controller.tasks().size(), 1);
         QVERIFY(controller.openPath(path("new/b.txt")));
-        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(controller.manifests().size(), 2);
+        QCOMPARE(controller.tasks().size(), 1);
+        // Clearing keeps the source that is copying.
+        controller.clearSources();
         QCOMPARE(controller.tasks().size(), 1);
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
         QCOMPARE(inventory(path("copy")), inventory(path("source")));
-        QCOMPARE(controller.manifests().size(), 1);
         QCOMPARE(controller.readyManifestCount(), 1);
+        controller.clearSources();
+        QVERIFY(controller.manifests().isEmpty());
+        QVERIFY(controller.tasks().isEmpty());
     }
 
     void overlappingPaths_data()

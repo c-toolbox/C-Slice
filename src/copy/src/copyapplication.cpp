@@ -27,7 +27,7 @@
 namespace {
 
 const QString kInstanceServerName = QStringLiteral("C-Opy");
-const QString kVersion = QStringLiteral("1.0.0");
+const QString kVersion = QStringLiteral("1.0.1");
 
 QGuiApplication *createApplication(int &argc, char **argv)
 {

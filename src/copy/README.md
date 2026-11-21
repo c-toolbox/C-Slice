@@ -4,7 +4,7 @@ A small robocopy front-end that copies each C-Slice output (one per SGCT window/
 
 C-Slice writes `<output name>.c-opy.json` next to its outputs when a slice finishes. C-Opy opens that manifest, maps every output identifier to its destination folders (from a saved cluster or edited in place), and runs `robocopy` for each output and destination.
 
-- Opening files, folders or manifests replaces the previous source selection and clears the destination preview and node checks (steps 3 and 4). Items selected or dropped together stay together. The selected cluster's rules and existing copy tasks are kept.
+- Opening files, folders or manifests adds them to the sources already open; one that is already open is not added twice. **Clear all** removes every source that is not copying, with its finished copies, and clears the node checks (step 4). The selected cluster's rules are kept.
 - Single instance: launching `C-Opy.exe <manifest.c-opy.json>` while C-Opy is running opens the new selection in the existing window (over `QLocalServer` "C-Opy").
 - Clusters and settings: `C-Opy/copy.conf` (KConfig, generated from `src/settings/copysettings.kcfg`) in the generic config folder (`%LOCALAPPDATA%` on Windows). Clusters can be imported from JSON cluster files.
 - Destination tokens: `{folder}` (output directory name), `{identifier}`, `{job}`, `{date}`. Manifest outputs without their own destinations use the cluster's `manifestDestinations`, else the `*` default rule (which files and folders use too).
