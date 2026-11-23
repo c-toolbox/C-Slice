@@ -75,9 +75,10 @@ public:
     std::vector<std::string> stallDiagnostics() const override;
     std::vector<std::string> cancelHungReads(double timeoutSeconds) override;
 
-    // A read blocked longer than this is cancelled (Windows: CancelSynchronousIo) and retried,
-    // up to MaxReadAttempts in total before the frame is reported as failed. Overridable in
-    // the node with the CSLICE_READ_TIMEOUT_SECONDS environment variable.
+    // A read blocked longer than this is cancelled (Windows: CancelSynchronousIo) and retried.
+    // Overridable in the node with the CSLICE_READ_TIMEOUT_SECONDS environment variable.
+    // While the source's share or drive is unreachable, failed reads are retried until it is
+    // back; otherwise a frame fails after MaxReadAttempts reads.
     static constexpr double DefaultReadTimeoutSeconds = 60.0;
     static constexpr int MaxReadAttempts = 3;
 

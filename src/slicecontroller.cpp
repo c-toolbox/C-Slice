@@ -753,7 +753,14 @@ public:
     {
         QMutexLocker locker(&m_mutex);
         if (renderedFrames != m_renderedFrames) {
-            m_lastProgressAt = QDateTime::currentMSecsSinceEpoch();
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            // Progress again after a stall (e.g. a network share that was down): like paused
+            // time, the stall does not count towards the rate of the remaining estimate.
+            const qint64 stalledMs = m_lastProgressAt > 0 ? now - m_lastProgressAt : 0;
+            if (stalledMs >= StallThresholdMs && m_startedAt > 0 && m_pausedAt == 0) {
+                m_startedAt += stalledMs;
+            }
+            m_lastProgressAt = now;
         }
         m_renderedFrames = renderedFrames;
         m_totalFrames = std::max(1, totalFrames);
@@ -1441,9 +1448,16 @@ void SliceController::createNodeProcess()
             m_verifyingSlice ? QStringLiteral("Verifying image headers.") : QStringLiteral("Processing media frames on the virtual dome."));
         Q_EMIT runningChanged();
     });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         appendLog(QStringLiteral("Process error: %1").arg(m_process->errorString()));
         Q_EMIT runningChanged();
+        // A process that never started emits no finished(); settle the run here instead, or a
+        // queue or C-Job job would stay "running" forever
+        if (error == QProcess::FailedToStart) {
+            QMetaObject::invokeMethod(this, [this]() {
+                onNodeProcessFinished(-1, QProcess::CrashExit);
+            }, Qt::QueuedConnection);
+        }
     });
     connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &SliceController::onNodeProcessFinished);
 }
@@ -1454,7 +1468,7 @@ void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus e
         writeCopyManifest();
     }
     m_pendingCopyManifest = QJsonObject();
-    handleProcessFinish();
+    handleProcessFinish(exitStatus == QProcess::NormalExit && exitCode == 0);
 
     if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
         updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
@@ -3737,6 +3751,8 @@ void SliceController::abortSlice()
         return;
     }
     appendLog(QStringLiteral("Aborting C-Slice node process."));
+    // The node may still exit with code 0 after a graceful abort, so remember it was aborted
+    m_abortRequested = true;
     // The node reads commands from stdin; WM_CLOSE (terminate) covers older nodes.
     m_process->write("abort\n");
     m_process->terminate();
@@ -5245,6 +5261,12 @@ void SliceController::connectToCJobServer()
     if (m_cjobSocket && m_cjobSocket->isOpen()) {
         return;  // Already connected
     }
+    if (m_cjobSocket) {
+        // A previous, closed socket would otherwise leak
+        m_cjobSocket->abort();
+        m_cjobSocket->deleteLater();
+        m_cjobSocket = nullptr;
+    }
 
     m_cjobSocket = new QLocalSocket(this);
     connect(m_cjobSocket, &QLocalSocket::connected, this, [this]() {
@@ -5335,19 +5357,12 @@ void SliceController::processCJobMessage(const QString &message)
         if (!jobId.isEmpty()) {
             qCInfo(cjobClient) << "Received launch command from C-Job for job:" << jobId;
 
-            // Find the matching job in the queue by ID and set runningJobIndex so UI updates correctly
-            int runningIndex = -1;
-            for (int i = 0; i < m_queue.size(); ++i) {
-                if (m_queue[i].jobId == jobId) {
-                    runningIndex = i;
-                    break;
-                }
+            if (running()) {
+                // Starting now would overwrite the job being tracked; fail this one instead
+                appendLog(QStringLiteral("C-Job asked to launch job %1 while another slice is running; refused.").arg(jobId));
+                reportCJobResult(jobId, QStringLiteral("failed"));
+                return;
             }
-
-            // Store the current job ID and set the running index so UI updates correctly
-            m_currentCJobJobId = jobId;
-            m_runningJobIndex = runningIndex;
-            Q_EMIT runningJobIndexChanged();
 
             // Retrieve stored parameters by job ID and apply them before launching
             JobInfo storedParams = retrieveStoredJob(jobId);
@@ -5481,7 +5496,8 @@ void SliceController::processCJobMessage(const QString &message)
                 applyJobSettings(storedParams);
 
                 // Launch the slice with stored job parameters
-                launchSlice();
+                // The job belongs to the queue entry with the same ID, if this instance queued it
+                startTrackedLaunch(queueIndexOf(jobId) >= 0 ? jobId : QString(), jobId);
 
                 // Restore original settings after launch (queued to avoid signal conflicts)
                 QMetaObject::invokeMethod(this, [this, origLeftInput, origRightInput, origOutputDirectory, origOutputName,
@@ -5563,8 +5579,11 @@ void SliceController::processCJobMessage(const QString &message)
                     applyJobSettings(originalJobSettings);
                 }, Qt::QueuedConnection);
             } else {
-                qCWarning(cjobClient) << "No stored parameters found for job:" << jobId << "- launching with current settings";
-                launchSlice();
+                // A job this instance never queued has no stored settings. Rendering it with
+                // whatever the UI currently shows would produce the wrong output, so refuse it
+                qCWarning(cjobClient) << "No stored parameters found for job:" << jobId;
+                appendLog(QStringLiteral("C-Job asked to launch unknown job %1; refused.").arg(jobId));
+                reportCJobResult(jobId, QStringLiteral("failed"));
             }
         }
     } else if (type == QLatin1String("job_complete")) {
@@ -6007,7 +6026,7 @@ bool SliceController::loadInternalQueue(const QString &filePath)
     if (root.value(QStringLiteral("type")).toString() != QLatin1String("c-slice-job-queue") || root.value(QStringLiteral("version")).toInt() != 1) return false;
     QVector<JobInfo> jobs; QMap<QString, JobInfo> stored;
     for (const QJsonValue &value : root.value(QStringLiteral("jobs")).toArray()) { JobInfo job; if (!jobInfoFromJson(value.toObject(), &job, &error) || stored.contains(job.jobId)) return false; jobs.append(job); stored.insert(job.jobId, job); }
-    m_queue = jobs; m_storedJobs = stored; m_runningJobIndex = -1; Q_EMIT runningJobIndexChanged(); Q_EMIT internalQueueChanged(); return true;
+    m_queue = jobs; m_storedJobs = stored; m_runningQueueJobId.clear(); Q_EMIT runningJobIndexChanged(); Q_EMIT internalQueueChanged(); return true;
 }
 
 void SliceController::setInternalQueueRunning(bool running)
@@ -6021,10 +6040,24 @@ void SliceController::setInternalQueueRunning(bool running)
         return;
     }
     m_internalQueueRunning = running;
+
+    // Starting the queue retries jobs that failed or were aborted earlier
+    if (running) {
+        bool statusChanged = false;
+        for (JobInfo &job : m_queue) {
+            if (job.status != QLatin1String("Pending") && job.jobId != m_runningQueueJobId) {
+                job.status = QStringLiteral("Pending");
+                statusChanged = true;
+            }
+        }
+        if (statusChanged) {
+            Q_EMIT internalQueueChanged();
+        }
+    }
     Q_EMIT internalQueueRunningChanged();
 
     // Auto-start the first job when enabling the queue (only for internal queue, not C-Job)
-    if (running && !m_cjobEnabled && !m_queue.isEmpty()) {
+    if (running && !m_cjobEnabled && nextPendingQueueIndex() >= 0 && !this->running()) {
         qCInfo(cjobClient) << "Internal queue enabled - starting first job";
         QMetaObject::invokeMethod(this, [this]() {
             launchNextFromQueue();
@@ -6123,14 +6156,14 @@ void SliceController::removeJobFromInternalQueue(int index)
 bool SliceController::beginQueuedJobEdit(int index)
 {
     if (isEditingQueuedJob() || m_cjobEnabled || running() || m_internalQueueRunning
-        || index < 0 || index >= m_queue.size() || index == m_runningJobIndex) {
+        || index < 0 || index >= m_queue.size() || index == runningJobIndex()) {
         qCWarning(cjobClient) << "Cannot edit queued job at index" << index;
         return false;
     }
 
     const JobInfo &job = m_queue.at(index);
-    if (job.status != QLatin1String("Pending")) {
-        qCWarning(cjobClient) << "Cannot edit non-pending queued job:" << job.jobId;
+    if (job.status == QLatin1String("Running")) {
+        qCWarning(cjobClient) << "Cannot edit a running queued job:" << job.jobId;
         return false;
     }
 
@@ -6154,16 +6187,16 @@ bool SliceController::saveQueuedJobEdit()
             continue;
         }
 
-        if (job.status != QLatin1String("Pending")) {
-            qCWarning(cjobClient) << "Cannot save a non-pending queued job:" << job.jobId;
+        if (job.status == QLatin1String("Running")) {
+            qCWarning(cjobClient) << "Cannot save a running queued job:" << job.jobId;
             return false;
         }
 
         JobInfo updated = captureCurrentJobSettings();
         updated.jobId = job.jobId;
         updated.instanceId = job.instanceId;
-        updated.status = job.status;
-        updated.progressCompleted = job.progressCompleted;
+        updated.status = QStringLiteral("Pending");
+        updated.progressCompleted = 0;
         updated.progressTotal = expectedSliceFrameCount();
         updated.jobName = generateJobName();
         job = updated;
@@ -6222,229 +6255,12 @@ void SliceController::launchNextFromQueue()
         return;
     }
 
-    if (m_queue.isEmpty()) {
-        qCWarning(cjobClient) << "No jobs in queue";
+    const int index = nextPendingQueueIndex();
+    if (index < 0) {
+        qCWarning(cjobClient) << "No pending jobs in queue";
         return;
     }
-
-    // Get the first job from queue but keep it in the queue for status tracking
-    JobInfo info = m_queue.first();
-    const JobInfo originalJobSettings = captureCurrentJobSettings();
-
-    // Temporarily store current settings
-    QString origInputType = m_inputType;
-    QString origLeftInput = m_leftInput;
-    QString origRightInput = m_rightInput;
-    QString origOutputDirectory = m_outputDirectory;
-    QString origOutputName = m_outputName;
-    bool origStereo = m_stereo;
-    bool origUpsideDown = m_upsideDown;
-    bool origStraightAlpha = m_straightAlpha;
-    bool origWarping = m_warping;
-    bool origBlendMask = m_blendMask;
-    int origStartIndex = m_startIndex;
-    int origStopIndex = m_stopIndex;
-    int origSteps = m_steps;
-    QString origMappingMode = m_mappingMode;
-    double origSurfaceRadius = m_surfaceRadius;
-    double origSurfaceFov = m_surfaceFov;
-    QString origLayerStereoMode = m_layerStereoMode;
-    int origLayerAlpha = m_layerAlpha;
-    bool origLayerRoiEnabled = m_layerRoiEnabled;
-    double origLayerRoiX = m_layerRoiX;
-    double origLayerRoiY = m_layerRoiY;
-    double origLayerRoiWidth = m_layerRoiWidth;
-    double origLayerRoiHeight = m_layerRoiHeight;
-    double origLayerPitch = m_layerPitch;
-    double origLayerYaw = m_layerYaw;
-    double origLayerRoll = m_layerRoll;
-    double origPlaneAzimuth = m_planeAzimuth;
-    double origPlaneElevation = m_planeElevation;
-    double origPlaneRoll = m_planeRoll;
-    double origPlaneDistance = m_planeDistance;
-    double origPlaneHorizontal = m_planeHorizontal;
-    double origPlaneVertical = m_planeVertical;
-    double origPlaneWidth = m_planeWidth;
-    double origPlaneHeight = m_planeHeight;
-    int origPlaneAspectRatio = m_planeAspectRatio;
-    QString origCodec = m_codec;
-    QString origPreset = preset();
-    QString origSoftwarePreset = m_softwarePreset;
-    QString origNvencPreset = m_nvencPreset;
-    QString origLibxTune = m_libxTune;
-    QString origCodecProfiles = m_codecProfiles;
-    QString origCodecTileWidths = m_codecTileWidths;
-    QString origNvencTune = m_nvencTune;
-    bool origNvencHardwareFrames = m_nvencHardwareFrames;
-    int origEncodingBitDepth = m_encodingBitDepth;
-    int origConstantQuality = m_constantQuality;
-    int origCrf = m_crf;
-    int origCq = m_cq;
-    int origQscale = m_qscale;
-    int origFrameRateNum = m_frameRateNum;
-    int origFrameRateDen = m_frameRateDen;
-    QString origParameterFile = m_parameterFile;
-    bool origUseOnlyIframes = m_useOnlyIframes;
-    double origGopSizeSeconds = m_gopSizeSeconds;
-    bool origPreferMatroska = m_preferMatroska;
-    QString origOutputContainerSuffix = outputContainerSuffix();
-    int origMaxEncoderThreads = m_maxEncoderThreads;
-    int origImageBufferingThreadCount = m_imageBufferingThreadCount;
-    int origCaptureGpuSlots = m_captureGpuSlots;
-
-    // Apply job parameters
-    setInputType(info.inputType);
-    setLeftInput(info.leftInput);
-    setRightInput(info.rightInput);
-    setOutputDirectory(info.outputDirectory);
-    setOutputName(info.outputName);
-    setStereo(info.stereo);
-    setUpsideDown(info.upsideDown);
-    setStraightAlpha(info.straightAlpha);
-    setWarping(info.warping);
-    setBlendMask(info.blendMask);
-    setStartIndex(info.startIndex);
-    setStopIndex(info.stopIndex);
-    setSteps(info.steps);
-    setMappingMode(info.mappingMode);
-    setSurfaceRadius(info.surfaceRadius);
-    setSurfaceFov(info.surfaceFov);
-    setLayerStereoMode(info.layerStereoMode);
-    setLayerAlpha(info.layerAlpha);
-    setLayerRoiEnabled(info.layerRoiEnabled);
-    setLayerRoiX(info.layerRoiX);
-    setLayerRoiY(info.layerRoiY);
-    setLayerRoiWidth(info.layerRoiWidth);
-    setLayerRoiHeight(info.layerRoiHeight);
-    setLayerPitch(info.layerPitch);
-    setLayerYaw(info.layerYaw);
-    setLayerRoll(info.layerRoll);
-    setPlaneAzimuth(info.planeAzimuth);
-    setPlaneElevation(info.planeElevation);
-    setPlaneRoll(info.planeRoll);
-    setPlaneDistance(info.planeDistance);
-    setPlaneHorizontal(info.planeHorizontal);
-    setPlaneVertical(info.planeVertical);
-    setPlaneWidth(info.planeWidth);
-    setPlaneHeight(info.planeHeight);
-    setPlaneAspectRatio(info.planeAspectRatio);
-    setCodec(info.codec);
-    setPreset(info.preset);
-    setSoftwarePreset(info.softwarePreset);
-    setNvencPreset(info.nvencPreset);
-    setLibxTune(info.libxTune);
-    setCodecProfiles(info.codecProfiles);
-    setCodecTileWidths(info.codecTileWidths);
-    setNvencTune(info.nvencTune);
-    setNvencHardwareFrames(info.nvencHardwareFrames);
-    setEncodingBitDepth(info.encodingBitDepth);
-    setConstantQuality(info.constantQuality);
-    setCrf(info.crf);
-    setCq(info.cq);
-    setQscale(info.qscale);
-    setFrameRateNum(info.frameRateNum);
-    setFrameRateDen(info.frameRateDen);
-    setParameterFile(info.parameterFile);
-    setUseOnlyIframes(info.useOnlyIframes);
-    setGopSizeSeconds(info.gopSizeSeconds);
-    setPreferMatroska(info.preferMatroska);
-    setOutputContainerSuffix(info.outputContainerSuffix);
-    setMaxEncoderThreads(info.maxEncoderThreads);
-    setImageBufferingThreadCount(info.imageBufferingThreadCount);
-    setCaptureGpuSlots(info.captureGpuSlots);
-
-    qCInfo(cjobClient) << "Launching queued job:" << info.jobName;
-
-    // Track which index is running (always 0 for next-from-queue)
-    m_runningJobIndex = 0;
-    Q_EMIT runningJobIndexChanged();
-
-    // Apply settings omitted by the legacy per-property block before launch.
-    applyJobSettings(info);
-
-    // Launch the slice with job parameters
-    launchSlice();
-
-    // Restore original settings after launch
-    QMetaObject::invokeMethod(this, [this, origLeftInput, origRightInput, origOutputDirectory, origOutputName,
-        origInputType, origStereo, origUpsideDown, origWarping, origBlendMask,
-        origStraightAlpha,
-        origStartIndex, origStopIndex, origSteps, origMappingMode,
-        origSurfaceRadius, origSurfaceFov, origLayerStereoMode, origLayerAlpha,
-        origLayerRoiEnabled, origLayerRoiX, origLayerRoiY, origLayerRoiWidth, origLayerRoiHeight,
-        origLayerPitch, origLayerYaw, origLayerRoll,
-        origPlaneAzimuth, origPlaneElevation, origPlaneRoll,
-        origPlaneDistance, origPlaneHorizontal, origPlaneVertical,
-        origPlaneWidth, origPlaneHeight, origPlaneAspectRatio,
-        origCodec, origPreset, origSoftwarePreset, origNvencPreset,
-        origLibxTune, origCodecProfiles, origCodecTileWidths, origNvencTune, origNvencHardwareFrames,
-        origEncodingBitDepth, origConstantQuality,
-        origCrf, origCq, origQscale,
-        origFrameRateNum, origFrameRateDen, origParameterFile,
-        origUseOnlyIframes, origGopSizeSeconds, origPreferMatroska,
-        origOutputContainerSuffix, origMaxEncoderThreads,
-        origImageBufferingThreadCount, origCaptureGpuSlots, originalJobSettings]() {
-        setInputType(origInputType);
-        setLeftInput(origLeftInput);
-        setRightInput(origRightInput);
-        setOutputDirectory(origOutputDirectory);
-        setOutputName(origOutputName);
-        setStereo(origStereo);
-        setUpsideDown(origUpsideDown);
-        setStraightAlpha(origStraightAlpha);
-        setWarping(origWarping);
-        setBlendMask(origBlendMask);
-        setStartIndex(origStartIndex);
-        setStopIndex(origStopIndex);
-        setSteps(origSteps);
-        setMappingMode(origMappingMode);
-        setSurfaceRadius(origSurfaceRadius);
-        setSurfaceFov(origSurfaceFov);
-        setLayerStereoMode(origLayerStereoMode);
-        setLayerAlpha(origLayerAlpha);
-        setLayerRoiEnabled(origLayerRoiEnabled);
-        setLayerRoiX(origLayerRoiX);
-        setLayerRoiY(origLayerRoiY);
-        setLayerRoiWidth(origLayerRoiWidth);
-        setLayerRoiHeight(origLayerRoiHeight);
-        setLayerPitch(origLayerPitch);
-        setLayerYaw(origLayerYaw);
-        setLayerRoll(origLayerRoll);
-        setPlaneAzimuth(origPlaneAzimuth);
-        setPlaneElevation(origPlaneElevation);
-        setPlaneRoll(origPlaneRoll);
-        setPlaneDistance(origPlaneDistance);
-        setPlaneHorizontal(origPlaneHorizontal);
-        setPlaneVertical(origPlaneVertical);
-        setPlaneWidth(origPlaneWidth);
-        setPlaneHeight(origPlaneHeight);
-        setPlaneAspectRatio(origPlaneAspectRatio);
-        setCodec(origCodec);
-        setPreset(origPreset);
-        setSoftwarePreset(origSoftwarePreset);
-        setNvencPreset(origNvencPreset);
-        setLibxTune(origLibxTune);
-        setCodecProfiles(origCodecProfiles);
-        setCodecTileWidths(origCodecTileWidths);
-        setNvencTune(origNvencTune);
-        setNvencHardwareFrames(origNvencHardwareFrames);
-        setEncodingBitDepth(origEncodingBitDepth);
-        setConstantQuality(origConstantQuality);
-        setCrf(origCrf);
-        setCq(origCq);
-        setQscale(origQscale);
-        setFrameRateNum(origFrameRateNum);
-        setFrameRateDen(origFrameRateDen);
-        setParameterFile(origParameterFile);
-        setUseOnlyIframes(origUseOnlyIframes);
-        setGopSizeSeconds(origGopSizeSeconds);
-        setPreferMatroska(origPreferMatroska);
-        setOutputContainerSuffix(origOutputContainerSuffix);
-        setMaxEncoderThreads(origMaxEncoderThreads);
-        setImageBufferingThreadCount(origImageBufferingThreadCount);
-        setCaptureGpuSlots(origCaptureGpuSlots);
-        applyJobSettings(originalJobSettings);
-    }, Qt::QueuedConnection);
+    launchJobAtQueueIndex(index);
 }
 
 void SliceController::launchJobAtQueueIndex(int index)
@@ -6456,6 +6272,10 @@ void SliceController::launchJobAtQueueIndex(int index)
 
     if (index < 0 || index >= m_queue.size()) {
         qCWarning(cjobClient) << "Invalid queue index:" << index;
+        return;
+    }
+    if (running()) {
+        qCWarning(cjobClient) << "Cannot launch a queued job while a slice is running";
         return;
     }
 
@@ -6586,15 +6406,11 @@ void SliceController::launchJobAtQueueIndex(int index)
 
     qCInfo(cjobClient) << "Launching queued job at index" << index << ":" << info.jobName;
 
-    // Track which index is running
-    m_runningJobIndex = index;
-    Q_EMIT runningJobIndexChanged();
-
     // Apply settings omitted by the legacy per-property block before launch.
     applyJobSettings(info);
 
-    // Launch the slice with job parameters
-    launchSlice();
+    // Launch the slice with job parameters, tracked by job ID
+    startTrackedLaunch(info.jobId, QString());
 
     // Restore original settings after launch
     QMetaObject::invokeMethod(this, [this, origLeftInput, origRightInput, origOutputDirectory, origOutputName,
@@ -6678,46 +6494,128 @@ void SliceController::launchJobAtQueueIndex(int index)
     }, Qt::QueuedConnection);
 }
 
-// Called when a process finishes - handle queue auto-advance
-void SliceController::handleProcessFinish()
+void SliceController::reportCJobResult(const QString &jobId, const QString &status)
 {
-    // If we were processing a job from C-Job, notify the server that it's complete
+    QJsonObject json;
+    json[QStringLiteral("type")] = QStringLiteral("complete_job");
+    json[QStringLiteral("job_id")] = jobId;
+    json[QStringLiteral("status")] = status;  // "completed", "failed" or "aborted"
+    sendJsonToCJob(json);
+}
+
+int SliceController::queueIndexOf(const QString &jobId) const
+{
+    if (jobId.isEmpty()) {
+        return -1;
+    }
+    for (int index = 0; index < m_queue.size(); ++index) {
+        if (m_queue.at(index).jobId == jobId) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+int SliceController::nextPendingQueueIndex() const
+{
+    for (int index = 0; index < m_queue.size(); ++index) {
+        if (m_queue.at(index).status == QLatin1String("Pending")) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+int SliceController::runningJobIndex() const
+{
+    return running() ? queueIndexOf(m_runningQueueJobId) : -1;
+}
+
+QStringList SliceController::internalQueueStatuses() const
+{
+    QStringList statuses;
+    statuses.reserve(m_queue.size());
+    for (const JobInfo &job : m_queue) {
+        statuses << (job.status.isEmpty() ? QStringLiteral("Pending") : job.status);
+    }
+    return statuses;
+}
+
+void SliceController::startTrackedLaunch(const QString &queueJobId, const QString &cjobJobId)
+{
+    m_abortRequested = false;
+    m_runningQueueJobId = queueJobId;
+    m_currentCJobJobId = cjobJobId;
+    const int index = queueIndexOf(queueJobId);
+    if (index >= 0) {
+        m_queue[index].status = QStringLiteral("Running");
+        Q_EMIT internalQueueChanged();
+    }
+
+    launchSlice();
+    Q_EMIT runningJobIndexChanged();
+
+    if (!running()) {
+        // launchSlice() rejected the job (missing input, bad output path, ...)
+        handleProcessFinish(false);
+    }
+}
+
+// Called when a run ends (or is rejected before starting). Only runs started from the queue or
+// by C-Job are tracked; the Slice and Verify buttons leave the queue untouched.
+void SliceController::handleProcessFinish(bool succeeded)
+{
+    const bool aborted = m_abortRequested;
+    succeeded = succeeded && !aborted;
+    m_abortRequested = false;
+
     if (!m_currentCJobJobId.isEmpty()) {
-        qCInfo(cjobClient) << "Job complete, notifying C-Job server";
-
-        QJsonObject json;
-        json[QStringLiteral("type")] = QStringLiteral("complete_job");
-        json[QStringLiteral("job_id")] = m_currentCJobJobId;
-
-        sendJsonToCJob(json);
+        const QString status = succeeded ? QStringLiteral("completed")
+            : (aborted ? QStringLiteral("aborted") : QStringLiteral("failed"));
+        qCInfo(cjobClient) << "Job" << m_currentCJobJobId << "finished with status" << status;
+        reportCJobResult(m_currentCJobJobId, status);
         m_currentCJobJobId.clear();
     }
 
-    // Remove the completed job from the queue at the running job index
-    if (!m_queue.isEmpty()) {
-        const int removeIndex = (m_runningJobIndex >= 0 && m_runningJobIndex < m_queue.size()) ? m_runningJobIndex : 0;
-        m_queue.remove(removeIndex);
+    if (m_runningQueueJobId.isEmpty()) {
+        return;
+    }
 
-        // Reset running job index after completion
-        if (m_runningJobIndex >= 0) {
-            m_runningJobIndex = -1;
-            Q_EMIT runningJobIndexChanged();
+    const QString jobId = m_runningQueueJobId;
+    m_runningQueueJobId.clear();
+    const int index = queueIndexOf(jobId);
+    if (index >= 0) {
+        if (succeeded) {
+            m_queue.remove(index);
+            m_storedJobs.remove(jobId);
         }
+        else {
+            // Keep failed and aborted jobs so they can be fixed and run again
+            m_queue[index].status = aborted ? QStringLiteral("Aborted") : QStringLiteral("Failed");
+        }
+    }
+    Q_EMIT runningJobIndexChanged();
+    Q_EMIT internalQueueChanged();
 
-        Q_EMIT internalQueueChanged();
-
-        // If internal queue is running and there are more jobs, start the next one
-        if (m_internalQueueRunning && !m_queue.isEmpty() && !m_cjobEnabled) {
-            qCInfo(cjobClient) << "Internal queue running - starting next job";
-            QMetaObject::invokeMethod(this, [this]() {
-                launchNextFromQueue();
-            }, Qt::QueuedConnection);
-        }
-    } else {
-        // Queue is empty after removal - reset running index
-        if (m_runningJobIndex >= 0) {
-            m_runningJobIndex = -1;
-            Q_EMIT runningJobIndexChanged();
-        }
+    if (!m_internalQueueRunning || m_cjobEnabled) {
+        return;
+    }
+    if (aborted) {
+        // An abort is a request to stop, not to move on to the next job
+        m_internalQueueRunning = false;
+        appendLog(QStringLiteral("Internal queue paused after abort."));
+        Q_EMIT internalQueueRunningChanged();
+        return;
+    }
+    if (nextPendingQueueIndex() >= 0) {
+        qCInfo(cjobClient) << "Internal queue running - starting next job";
+        QMetaObject::invokeMethod(this, [this]() {
+            launchNextFromQueue();
+        }, Qt::QueuedConnection);
+    }
+    else {
+        m_internalQueueRunning = false;
+        appendLog(QStringLiteral("Internal queue finished."));
+        Q_EMIT internalQueueRunningChanged();
     }
 }

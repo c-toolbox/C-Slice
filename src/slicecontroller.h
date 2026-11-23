@@ -158,6 +158,7 @@ class SliceController : public QObject {
     Q_PROPERTY(QStringList internalQueuedJobs READ internalQueuedJobs NOTIFY internalQueueChanged)
     Q_PROPERTY(bool internalQueueRunning READ isInternalQueueRunning WRITE setInternalQueueRunning NOTIFY internalQueueRunningChanged)
     Q_PROPERTY(int runningJobIndex READ runningJobIndex NOTIFY runningJobIndexChanged)
+    Q_PROPERTY(QStringList internalQueueStatuses READ internalQueueStatuses NOTIFY internalQueueChanged)
     Q_PROPERTY(bool editingQueuedJob READ isEditingQueuedJob NOTIFY editingQueuedJobChanged)
     Q_PROPERTY(QString editedQueuedJobName READ editedQueuedJobName NOTIFY editingQueuedJobChanged)
 
@@ -947,20 +948,30 @@ private:
     QStringList internalQueuedJobs() const;
     bool isInternalQueueRunning() const { return m_internalQueueRunning; }
     void setInternalQueueRunning(bool running);
-    int runningJobIndex() const { return m_runningJobIndex; }
+    int runningJobIndex() const;
+    QStringList internalQueueStatuses() const;
     bool isEditingQueuedJob() const { return !m_editedQueuedJobId.isEmpty(); }
     QString editedQueuedJobName() const { return m_editedQueuedJobName; }
 
     bool m_internalQueueRunning = false;
-    int m_runningJobIndex = -1;
+    // Job ID of the queue entry being processed (empty = the run did not start from the queue).
+    // Tracked by ID rather than index so reordering the queue mid-run cannot misattribute it.
+    QString m_runningQueueJobId;
+    bool m_abortRequested = false;
     QString m_editedQueuedJobId;
     QString m_editedQueuedJobName;
     JobInfo m_preEditJobSettings;
 
     QString generateJobName() const;
 
-    // Process finish handler for queue auto-advance
-    void handleProcessFinish();
+    // Settles a finished run: reports it to C-Job and updates the queue entry it came from
+    void handleProcessFinish(bool succeeded);
+    // For queue and C-Job launches: marks the job running, launches it, and settles it at once
+    // if the launch was rejected (no node process will finish to do that later)
+    void startTrackedLaunch(const QString &queueJobId, const QString &cjobJobId);
+    void reportCJobResult(const QString &jobId, const QString &status);
+    int queueIndexOf(const QString &jobId) const;
+    int nextPendingQueueIndex() const;
 };
 
 #endif // CSLICE_SLICECONTROLLER_H

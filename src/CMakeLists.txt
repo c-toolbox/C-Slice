@@ -402,7 +402,7 @@ if(CSLICE_INSTALL_DEPENDENCIES)
 
 endif()
 
-# --- Include C-Job via git subtree ---
+# --- C-Job (sources kept in this repo under cjob/) ---
 add_subdirectory(cjob/src)
 
 # --- C-Opy (robocopy front-end for slice outputs) ---

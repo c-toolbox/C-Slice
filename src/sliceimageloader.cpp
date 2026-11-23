@@ -46,6 +46,31 @@ bool cancelPendingThreadIo(std::thread &thread)
 #endif
 }
 
+// Whether the volume or network share holding the file answers. A missing file or folder on a
+// reachable share is a real error, but when not even the share's root can be listed (a
+// disconnected or hung share, an unplugged drive) the file may well be there once it is back.
+bool shareReachable(const std::filesystem::path &file)
+{
+    std::error_code absoluteError;
+    std::filesystem::path folder = std::filesystem::absolute(file, absoluteError).parent_path();
+    if (absoluteError || folder.empty()) {
+        return true;
+    }
+    while (!folder.empty()) {
+        std::error_code error;
+        if (std::filesystem::is_directory(folder, error) && !error) {
+            return true;
+        }
+        const std::filesystem::path parent = folder.parent_path();
+        // "\\server\share" -> "\\server" is no folder of its own; nor is anything above a root.
+        if (parent == folder || parent == folder.root_name()) {
+            break;
+        }
+        folder = parent;
+    }
+    return false;
+}
+
 struct VerificationFileSize {
     std::uintmax_t bytes = 0;
     bool known = false;
@@ -179,6 +204,18 @@ void SliceImageLoader::setPaused(bool paused)
         m_paused = paused;
         if (!m_paused) {
             m_failures.clear();
+            // A failed frame was never read again, so resuming after "Pause on image error"
+            // waited for it forever. Resuming now retries it (e.g. once a share is back).
+            for (SourceState &source : m_sources) {
+                for (FrameSlot &frame : source.frames) {
+                    if (frame.failed && !(m_releasedFrameSequenceIndex && frame.sequenceIndex <= *m_releasedFrameSequenceIndex)) {
+                        frame.failed = false;
+                        frame.error.clear();
+                        // Scheduling continues after the current frame; step back to this one.
+                        m_nextScheduleSequenceIndex = std::min(m_nextScheduleSequenceIndex, frame.sequenceIndex);
+                    }
+                }
+            }
         }
     }
     if (!paused) {
@@ -988,8 +1025,29 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
         std::string error;
         bool ok = false;
         bool timedOut = false;
+        // Failed reads while the folder itself was reachable; those count towards MaxReadAttempts.
         int attempt = 1;
+        // While the share is unreachable the read is retried until it answers again.
+        int unreachableWaits = 0;
+        std::chrono::steady_clock::time_point unreachableSince{};
+        std::chrono::steady_clock::time_point lastWaitLog{};
         Wuffs::DecodeContext::Timing timing;
+        const auto log = [this](std::string message) {
+            std::lock_guard diagnosticsLock(m_diagnosticsMutex);
+            m_logMessages.push_back(std::move(message));
+        };
+        // Sleeps between retries; false when the loader is stopping.
+        const auto waitBeforeRetry = [&slot](std::chrono::steady_clock::duration delay) {
+            std::unique_lock slotLock(slot.mutex);
+            slot.workAvailable.wait_for(slotLock, delay, [&slot]() { return slot.stopping; });
+            if (slot.stopping) {
+                return false;
+            }
+            // Restart the hung-read clock for the retry.
+            slot.stateSince = std::chrono::steady_clock::now();
+            slot.ioCancelled = false;
+            return true;
+        };
         while (true) {
             error.clear();
             ok = Wuffs::decodeFile(buffer.path, buffer.image, slot.decodeContext, &error);
@@ -1001,18 +1059,51 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
                 }
                 timedOut = !ok && slot.ioCancelled;
                 slot.ioCancelled = false;
-                if (!timedOut || attempt >= MaxReadAttempts) {
-                    break;
+            }
+            // Decoded, or read but not a valid image: retrying would not change anything.
+            if (ok || timing.fileBytes > 0) {
+                break;
+            }
+
+            // The file could not be read. While its share is unreachable (disconnected, or so
+            // hung that the read was cancelled) wait for it to come back instead of failing.
+            if (!shareReachable(buffer.path)) {
+                const auto now = std::chrono::steady_clock::now();
+                if (unreachableWaits == 0) {
+                    unreachableSince = now;
                 }
-                // Restart the hung-read clock for the retry.
-                slot.stateSince = std::chrono::steady_clock::now();
+                if (unreachableWaits == 0 || now - lastWaitLog >= std::chrono::minutes(5)) {
+                    lastWaitLog = now;
+                    log(std::format("ReadWait worker {} frame {} source not reachable for {:.0f}s, retrying until it is: {}",
+                        workerIndex, buffer.frameIndex, std::chrono::duration<double>(now - unreachableSince).count(),
+                        error.empty() ? buffer.path.string() : error));
+                }
+                // 5, 10, 20, then every 30 seconds.
+                const auto delay = std::min<std::chrono::steady_clock::duration>(
+                    std::chrono::seconds(5) * (1 << std::min(unreachableWaits, 3)), std::chrono::seconds(30));
+                ++unreachableWaits;
+                if (!waitBeforeRetry(delay)) {
+                    return;
+                }
+                continue;
             }
-            {
-                std::lock_guard diagnosticsLock(m_diagnosticsMutex);
-                m_logMessages.push_back(std::format("ReadRetry worker {} frame {} attempt {}/{} after cancelled read: {}",
-                    workerIndex, buffer.frameIndex, attempt + 1, MaxReadAttempts, buffer.path.string()));
+
+            if (attempt >= MaxReadAttempts) {
+                break;
             }
+            log(std::format("ReadRetry worker {} frame {} attempt {}/{} after {}: {}",
+                workerIndex, buffer.frameIndex, attempt + 1, MaxReadAttempts,
+                timedOut ? "cancelled read" : "failed read", buffer.path.string()));
             ++attempt;
+            if (!waitBeforeRetry(std::chrono::seconds(1))) {
+                return;
+            }
+        }
+        if (ok && unreachableWaits > 0) {
+            log(std::format("ReadRecovered worker {} frame {} source reachable again after {:.0f}s: {}",
+                workerIndex, buffer.frameIndex,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - unreachableSince).count(),
+                buffer.path.string()));
         }
         if (timedOut) {
             error = std::format("Read timed out {} times (network share not responding?): '{}'", attempt, buffer.path.string());

@@ -43,11 +43,13 @@ Each run writes everything the node prints to `<output directory>/logs/cslice_no
 - `SlowRead` / `SlowDecode`: a single image took more than 10 seconds to read or decode. The line names the worker, the frame and the file.
 - `DecodeFailed`: an image could not be decoded. The line includes the reason.
 - `Stall no rendered frame for …s`: printed when no frame has been rendered for 30 seconds, followed by `Stall LoaderState/LoaderSource/LoaderSlot` lines. They show what the render thread is waiting for (input frame, readback slot or encoder) and, for each loader slot, which file it has been working on and for how long. A slot stuck in `Decoding` for minutes on one file usually means a hung network read.
-- `ReadTimeout` / `ReadRetry`: a read was blocked for 60 seconds, for example because a network share stopped responding. C-Slice cancels the read and tries the file again, up to 3 attempts in total. If every attempt times out, the frame fails with *Read timed out* and is handled according to the **Image errors** setting (abort, pause or continue).
+- `ReadTimeout`: a read was blocked for 60 seconds, for example because a network share stopped responding. C-Slice cancels the read so it can be tried again.
+- `ReadWait` / `ReadRecovered`: an image could not be read and the share or drive it is on does not answer (it is disconnected, unplugged or hung). C-Slice does not fail the frame. It retries after 5, 10 and 20 seconds, then every 30 seconds, and repeats the `ReadWait` line every 5 minutes. When the share is back, the read succeeds, `ReadRecovered` says after how long, and the job continues by itself. **Abort** stops the job while it waits.
+- `ReadRetry`: an image could not be read although its share answers. C-Slice tries the file again, up to 3 attempts in total. If every attempt fails, for example because the file is missing, the frame fails and is handled according to the **Image errors** setting (abort, pause or continue). With *pause*, **Resume** reads the failed frame again.
 
 Set the environment variable `CSLICE_STALL_SECONDS` to change the 30-second stall threshold, and `CSLICE_READ_TIMEOUT_SECONDS` to change the 60-second read timeout (`0` turns read cancellation off). Read cancellation is only available on Windows.
 
-While no frame has been rendered for 30 seconds, the remaining time in the Progress panel shows *unknown, no progress for …* instead of a growing estimate.
+While no frame has been rendered for 30 seconds, the remaining time in the Progress panel shows *unknown, no progress for …* instead of a growing estimate. When frames are rendered again, the estimate resumes without counting the time spent waiting.
 
 ### Abort does not stop the node
 
