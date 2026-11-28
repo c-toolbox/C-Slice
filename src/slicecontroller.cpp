@@ -13,6 +13,8 @@
 #include "slicewuffs.h"
 #include "utils/imagesequenceutils.h"
 
+#include <KConfig>
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -1414,6 +1416,8 @@ SliceController::SliceController(QObject *parent)
                 .arg(exitStatus == QProcess::NormalExit ? QStringLiteral("normal") : QStringLiteral("crashed")));
             Q_EMIT audioMuxRunningChanged();
         });
+
+    loadRecentJobs();
 }
 
 SliceController::~SliceController()
@@ -3711,6 +3715,7 @@ void SliceController::launchSlice()
     m_process->setWorkingDirectory(QCoreApplication::applicationDirPath());
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
     m_process->start();
+    recordRecentJob();
 }
 
 void SliceController::pauseSlice()
@@ -6027,6 +6032,187 @@ bool SliceController::loadInternalQueue(const QString &filePath)
     QVector<JobInfo> jobs; QMap<QString, JobInfo> stored;
     for (const QJsonValue &value : root.value(QStringLiteral("jobs")).toArray()) { JobInfo job; if (!jobInfoFromJson(value.toObject(), &job, &error) || stored.contains(job.jobId)) return false; jobs.append(job); stored.insert(job.jobId, job); }
     m_queue = jobs; m_storedJobs = stored; m_runningQueueJobId.clear(); Q_EMIT runningJobIndexChanged(); Q_EMIT internalQueueChanged(); return true;
+}
+
+namespace {
+
+const QString kRecentJobsFormat = QStringLiteral("c-slice-recent-jobs");
+const QString kRecentJobsFileName = QStringLiteral("recent-jobs.json");
+constexpr int kMaxRecentJobs = 25;
+
+} // namespace
+
+QString SliceController::recentJobsFilePath() const
+{
+    // KConfig resolves the relative kcfgfile name against the generic config folder.
+    const QString settingsFile = QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation))
+        .filePath(SliceSettings::self()->config()->name());
+    return QDir::toNativeSeparators(QFileInfo(settingsFile).absoluteDir().filePath(kRecentJobsFileName));
+}
+
+QVariantList SliceController::recentJobs() const
+{
+    QVariantList result;
+    result.reserve(m_recentJobs.size());
+    for (const RecentJob &recent : m_recentJobs) {
+        const JobInfo &job = recent.job;
+        result << QVariantMap {
+            { QStringLiteral("name"), job.jobName },
+            { QStringLiteral("time"), recent.time.toLocalTime().toString(Qt::ISODate) },
+            { QStringLiteral("timeText"), QLocale().toString(recent.time.toLocalTime(), QLocale::ShortFormat) },
+            { QStringLiteral("configuration"), QFileInfo(job.configuration).fileName() },
+            { QStringLiteral("inputType"), job.inputType },
+            { QStringLiteral("input"), QDir::toNativeSeparators(job.leftInput) },
+            { QStringLiteral("stereo"), job.stereo },
+            { QStringLiteral("output"), QDir::toNativeSeparators(QDir(job.outputDirectory).filePath(job.outputName)) },
+            { QStringLiteral("codec"), job.codec },
+            { QStringLiteral("mappingMode"), job.mappingMode },
+            { QStringLiteral("frames"), ImageSequenceUtils::expectedFrameCount(job.startIndex, job.stopIndex, job.steps) },
+        };
+    }
+    return result;
+}
+
+void SliceController::recordRecentJob()
+{
+    RecentJob recent;
+    recent.time = QDateTime::currentDateTimeUtc();
+    recent.job = captureCurrentJobSettings();
+    recent.job.jobId = QStringLiteral("recent-%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-')));
+    recent.job.jobName = generateJobName();
+
+    // Running the same settings again moves the job to the top instead of adding a copy.
+    const QJsonValue settings = jobInfoToJson(recent.job).value(QStringLiteral("settings"));
+    m_recentJobs.removeIf([&settings](const RecentJob &existing) {
+        return jobInfoToJson(existing.job).value(QStringLiteral("settings")) == settings;
+    });
+    m_recentJobs.prepend(recent);
+    while (m_recentJobs.size() > kMaxRecentJobs) {
+        m_recentJobs.removeLast();
+    }
+    saveRecentJobs();
+    Q_EMIT recentJobsChanged();
+}
+
+void SliceController::loadRecentJobs()
+{
+    m_recentJobs.clear();
+    QFile file(recentJobsFilePath());
+    if (!file.exists()) {
+        return;
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        qCWarning(cjobClient) << "Could not read recent jobs from" << file.fileName() << ":" << file.errorString();
+        return;
+    }
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    if (root.value(QStringLiteral("type")).toString() != kRecentJobsFormat || root.value(QStringLiteral("version")).toInt() != 1) {
+        qCWarning(cjobClient) << "Ignoring recent jobs file with an unknown format:" << file.fileName();
+        return;
+    }
+    const QJsonArray jobs = root.value(QStringLiteral("jobs")).toArray();
+    for (const QJsonValue &value : jobs) {
+        const QJsonObject json = value.toObject();
+        RecentJob recent;
+        QString error;
+        if (!jobInfoFromJson(json, &recent.job, &error)) {
+            qCWarning(cjobClient) << "Skipping recent job:" << error;
+            continue;
+        }
+        recent.time = QDateTime::fromString(json.value(QStringLiteral("time")).toString(), Qt::ISODate);
+        m_recentJobs << recent;
+        if (m_recentJobs.size() >= kMaxRecentJobs) {
+            break;
+        }
+    }
+}
+
+void SliceController::saveRecentJobs() const
+{
+    const QString path = recentJobsFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QJsonArray jobs;
+    for (const RecentJob &recent : m_recentJobs) {
+        QJsonObject json = jobInfoToJson(recent.job);
+        json[QStringLiteral("time")] = recent.time.toUTC().toString(Qt::ISODate);
+        jobs.append(json);
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        qCWarning(cjobClient) << "Could not write recent jobs to" << path << ":" << file.errorString();
+        return;
+    }
+    file.write(QJsonDocument(QJsonObject {
+        { QStringLiteral("type"), kRecentJobsFormat },
+        { QStringLiteral("version"), 1 },
+        { QStringLiteral("jobs"), jobs } }).toJson());
+    if (!file.commit()) {
+        qCWarning(cjobClient) << "Could not write recent jobs to" << path << ":" << file.errorString();
+    }
+}
+
+bool SliceController::loadRecentJob(int index)
+{
+    if (index < 0 || index >= m_recentJobs.size()) {
+        return false;
+    }
+    if (running()) {
+        appendLog(QStringLiteral("Wait for the running slice to finish before loading a recent job."));
+        return false;
+    }
+    if (isEditingQueuedJob()) {
+        appendLog(QStringLiteral("Save or cancel the queued job edit before loading a recent job."));
+        return false;
+    }
+
+    const JobInfo job = m_recentJobs.at(index).job;
+    applyJobSettings(job);
+    // Setting the inputs starts indexing that adopts the detected frame range. Index again
+    // without adopting it, so the job keeps its own range (the earlier request is dropped).
+    if (m_inputType == QStringLiteral("Image sequence")) {
+        refreshImageSequenceStatus(false, true, true);
+    }
+    else {
+        refreshVideoMetadataStatus(false, true, true);
+    }
+    setStartIndex(job.startIndex);
+    setStopIndex(job.stopIndex);
+    appendLog(QStringLiteral("Loaded recent job: %1").arg(job.jobName));
+    return true;
+}
+
+void SliceController::runRecentJob(int index)
+{
+    if (loadRecentJob(index)) {
+        launchSlice();
+    }
+}
+
+void SliceController::queueRecentJob(int index)
+{
+    if (loadRecentJob(index)) {
+        queueJob();
+    }
+}
+
+void SliceController::removeRecentJob(int index)
+{
+    if (index < 0 || index >= m_recentJobs.size()) {
+        return;
+    }
+    m_recentJobs.removeAt(index);
+    saveRecentJobs();
+    Q_EMIT recentJobsChanged();
+}
+
+void SliceController::clearRecentJobs()
+{
+    if (m_recentJobs.isEmpty()) {
+        return;
+    }
+    m_recentJobs.clear();
+    saveRecentJobs();
+    Q_EMIT recentJobsChanged();
 }
 
 void SliceController::setInternalQueueRunning(bool running)

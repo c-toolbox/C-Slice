@@ -67,6 +67,131 @@ Kirigami.ApplicationWindow {
         Label { text: qsTr("Loading a queue replaces all current queued jobs.") }
     }
 
+    Dialog {
+        id: recentJobsDialog
+        title: qsTr("Recent Jobs")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(window.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 48)
+        height: Math.min(window.height - Kirigami.Units.gridUnit * 4, Kirigami.Units.gridUnit * 34)
+        standardButtons: Dialog.Close
+
+        readonly property bool canLoad: !controller.running && !controller.editingQueuedJob
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.smallSpacing
+
+            Label {
+                text: controller.recentJobs.length === 0
+                    ? qsTr("No jobs yet. Every slice that is started, also from the queue, is added here.")
+                    : qsTr("Load restores all settings of the job; Run also starts it, and Queue adds it to the queue.")
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                opacity: 0.76
+            }
+
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
+
+                ListView {
+                    model: controller.recentJobs
+                    spacing: Kirigami.Units.largeSpacing
+                    delegate: RowLayout {
+                        width: ListView.view.width
+                        spacing: Kirigami.Units.smallSpacing
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            Label {
+                                text: modelData.name
+                                font.bold: true
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: [modelData.timeText, modelData.configuration, modelData.mappingMode,
+                                       modelData.codec, modelData.stereo ? qsTr("Stereo") : qsTr("Mono")]
+                                      .filter(function(part) { return part && part.length > 0 }).join(" · ")
+                                elide: Text.ElideRight
+                                font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                opacity: 0.76
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: qsTr("In: %1").arg(modelData.input)
+                                elide: Text.ElideMiddle
+                                font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                opacity: 0.65
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: qsTr("Out: %1").arg(modelData.output)
+                                elide: Text.ElideMiddle
+                                font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                opacity: 0.65
+                                Layout.fillWidth: true
+                            }
+                        }
+                        Button {
+                            text: qsTr("Load")
+                            icon.name: "document-open-recent"
+                            icon.color: Kirigami.Theme.textColor
+                            enabled: recentJobsDialog.canLoad
+                            onClicked: {
+                                if (controller.loadRecentJob(index))
+                                    recentJobsDialog.close()
+                            }
+                            ToolTip.text: qsTr("Restore the settings of this job")
+                            ToolTip.visible: hovered
+                        }
+                        Button {
+                            text: qsTr("Run")
+                            icon.name: "media-playback-start"
+                            icon.color: Kirigami.Theme.textColor
+                            enabled: recentJobsDialog.canLoad
+                            onClicked: {
+                                controller.runRecentJob(index)
+                                recentJobsDialog.close()
+                            }
+                            ToolTip.text: qsTr("Restore the settings of this job and start slicing")
+                            ToolTip.visible: hovered
+                        }
+                        Button {
+                            text: qsTr("Queue")
+                            icon.name: "list-add"
+                            icon.color: Kirigami.Theme.textColor
+                            enabled: recentJobsDialog.canLoad
+                            onClicked: controller.queueRecentJob(index)
+                            ToolTip.text: qsTr("Restore the settings of this job and add it to the queue")
+                            ToolTip.visible: hovered
+                        }
+                        ToolButton {
+                            icon.name: "list-remove"
+                            icon.color: Kirigami.Theme.textColor
+                            onClicked: controller.removeRecentJob(index)
+                            ToolTip.text: qsTr("Remove from the list")
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+            }
+
+            Button {
+                text: qsTr("Clear List")
+                icon.name: "edit-clear-history"
+                icon.color: Kirigami.Theme.textColor
+                enabled: controller.recentJobs.length > 0
+                onClicked: controller.clearRecentJobs()
+            }
+        }
+    }
+
     Component.onCompleted: {
         if (controller.outputDirectory.length === 0) {
             controller.outputDirectory = app.urlToPath(StandardPaths.writableLocation(StandardPaths.MoviesLocation))
@@ -660,6 +785,7 @@ Kirigami.ApplicationWindow {
             MenuItem { text: qsTr("Edit Output Path Config…"); icon.name: "document-edit"; onTriggered: outputPathConfigEditor.open() }
             MenuItem { action: openOutputDirectoryAction }
             MenuSeparator {}
+            MenuItem { text: qsTr("Recent Jobs…"); icon.name: "document-open-recent"; onTriggered: recentJobsDialog.open() }
             MenuItem { text: qsTr("Save Job Queue…"); icon.name: "document-save"; enabled: !controller.running && !controller.internalQueueRunning && !controller.cjobEnabled && !controller.editingQueuedJob; onTriggered: saveQueueDialog.open() }
             MenuItem { text: qsTr("Load Job Queue…"); icon.name: "document-open"; enabled: !controller.running && !controller.internalQueueRunning && !controller.cjobEnabled && !controller.editingQueuedJob; onTriggered: loadQueueDialog.open() }
             MenuSeparator {}
@@ -1632,6 +1758,15 @@ Kirigami.ApplicationWindow {
                                     icon.name: "document-open"
                                     enabled: !controller.running && !controller.internalQueueRunning && !controller.cjobEnabled && !controller.editingQueuedJob
                                     onClicked: loadQueueDialog.open()
+                                }
+                                Button {
+                                    text: qsTr("Recent…")
+                                    icon.name: "document-open-recent"
+                                    onClicked: recentJobsDialog.open()
+                                    ToolTip.text: controller.recentJobs.length > 0
+                                        ? qsTr("Load, run or queue one of the last %1 jobs again").arg(controller.recentJobs.length)
+                                        : qsTr("No jobs yet")
+                                    ToolTip.visible: hovered
                                 }
                                 CheckBox {
                                     checked: controller.cjobEnabled

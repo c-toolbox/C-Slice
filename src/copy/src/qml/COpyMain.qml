@@ -482,6 +482,116 @@ Kirigami.ApplicationWindow {
         }
     }
 
+    Dialog {
+        id: recentCopiesDialog
+        title: qsTr("Recent copies")
+        modal: true
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(window.width - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 36)
+        height: Math.min(window.height - Kirigami.Units.gridUnit * 4, Kirigami.Units.gridUnit * 30)
+        standardButtons: Dialog.Close
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.smallSpacing
+
+            Label {
+                text: controller.recentCopies.length === 0
+                    ? qsTr("No copies yet. Every Start copy is added here, so it can be loaded or copied again.")
+                    : qsTr("Load puts the sources back and applies the cluster; Copy again also starts copying.")
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+                opacity: 0.76
+            }
+
+            ScrollView {
+                id: recentCopiesScroll
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: availableWidth
+
+                ListView {
+                    model: controller.recentCopies
+                    spacing: Kirigami.Units.smallSpacing
+                    delegate: RowLayout {
+                        width: ListView.view.width
+                        spacing: Kirigami.Units.smallSpacing
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            Label {
+                                text: modelData.name
+                                font.bold: true
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: (modelData.cluster.length > 0 ? qsTr("To %1").arg(modelData.cluster) : qsTr("No cluster"))
+                                      + " · " + modelData.timeText
+                                elide: Text.ElideRight
+                                font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                opacity: 0.76
+                                Layout.fillWidth: true
+                            }
+                            Repeater {
+                                model: modelData.sources
+                                delegate: Label {
+                                    text: modelData.path
+                                    elide: Text.ElideMiddle
+                                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                                    opacity: 0.65
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                        Button {
+                            text: qsTr("Load")
+                            icon.name: "document-open-recent"
+                            icon.color: Kirigami.Theme.textColor
+                            enabled: !controller.running
+                            onClicked: {
+                                if (controller.loadRecentCopy(index))
+                                    recentCopiesDialog.close()
+                            }
+                            ToolTip.text: qsTr("Open these sources again and apply the cluster")
+                            ToolTip.visible: hovered
+                        }
+                        Button {
+                            text: qsTr("Copy again")
+                            icon.name: "media-playback-start"
+                            icon.color: Kirigami.Theme.textColor
+                            enabled: !controller.running
+                            onClicked: {
+                                controller.runRecentCopy(index)
+                                recentCopiesDialog.close()
+                            }
+                            ToolTip.text: qsTr("Open these sources again, apply the cluster and start copying")
+                            ToolTip.visible: hovered
+                        }
+                        ToolButton {
+                            icon.name: "list-remove"
+                            icon.color: Kirigami.Theme.textColor
+                            onClicked: controller.removeRecentCopy(index)
+                            ToolTip.text: qsTr("Remove from the list")
+                            ToolTip.visible: hovered
+                        }
+                    }
+                }
+            }
+
+            Button {
+                text: qsTr("Clear list")
+                icon.name: "edit-clear-history"
+                icon.color: Kirigami.Theme.textColor
+                enabled: controller.recentCopies.length > 0
+                onClicked: controller.clearRecentCopies()
+            }
+        }
+    }
+
     Kirigami.PromptDialog {
         id: deletePresetDialog
         title: qsTr("Delete cluster")
@@ -621,6 +731,16 @@ Kirigami.ApplicationWindow {
                                 }
                             }
                             Item { Layout.fillWidth: true }
+                            Button {
+                                text: qsTr("Recent…")
+                                icon.name: "document-open-recent"
+                                icon.color: Kirigami.Theme.textColor
+                                onClicked: recentCopiesDialog.open()
+                                ToolTip.text: controller.recentCopies.length > 0
+                                    ? qsTr("Load or copy one of the last %1 copies again").arg(controller.recentCopies.length)
+                                    : qsTr("No copies yet")
+                                ToolTip.visible: hovered
+                            }
                             Button {
                                 text: qsTr("Clear all")
                                 icon.name: "edit-clear-list"

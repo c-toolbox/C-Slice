@@ -8,6 +8,7 @@
 #ifndef COPYCONTROLLER_H
 #define COPYCONTROLLER_H
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QJsonObject>
@@ -123,6 +124,10 @@ class COpyController : public QObject {
     Q_PROPERTY(QString defaultAccount READ defaultAccount WRITE setDefaultAccount NOTIFY accountSettingsChanged)
     // Cluster name -> account name, for the clusters that have their own account on this computer.
     Q_PROPERTY(QVariantMap clusterAccounts READ clusterAccounts NOTIFY accountSettingsChanged)
+    // Most recent first. Each: { name, time (ISO 8601), timeText, cluster, samePath, sources:
+    // [{ kind: "file", "folder" or "manifest", path }] }. Every Start copy that queues tasks adds
+    // its sources (or moves an equal entry to the top). Kept in recent-copies.json.
+    Q_PROPERTY(QVariantList recentCopies READ recentCopies NOTIFY recentCopiesChanged)
 
 public:
     explicit COpyController(QObject *parent = nullptr);
@@ -292,6 +297,15 @@ public:
     // A deleted source is removed from the sources. Refused while copying.
     Q_INVOKABLE void deleteTargets(const QVariantList &ids);
 
+    QVariantList recentCopies() const;
+    // Replaces the sources that are not copying with the recent copy's sources and applies its
+    // cluster. Refused while copying or deleting.
+    Q_INVOKABLE bool loadRecentCopy(int index);
+    // Loads the recent copy, then starts copying.
+    Q_INVOKABLE void runRecentCopy(int index);
+    Q_INVOKABLE void removeRecentCopy(int index);
+    Q_INVOKABLE void clearRecentCopies();
+
     Q_INVOKABLE void clearLog();
     // "1:05" or "1:02:03"; for elapsed and remaining copy times.
     Q_INVOKABLE QString formatDuration(double seconds) const;
@@ -330,6 +344,7 @@ Q_SIGNALS:
     void libraryFoldersChanged();
     void nodesChanged();
     void targetsChanged();
+    void recentCopiesChanged();
 
 private:
     using DestinationMap = QMap<QString, QStringList>;
@@ -563,6 +578,26 @@ private:
     // Starts a check (or a delete, then a check) of the target on the worker threads.
     void runTargetJob(CheckedTarget &target, bool remove);
     void finishTargetJob(int targetId, bool removed, const COpyTargets::Inspection &inspection, const QString &error);
+
+    struct RecentSource {
+        // "file", "folder" or "manifest"
+        QString kind;
+        QString path;
+        bool operator==(const RecentSource &other) const = default;
+    };
+    struct RecentCopy {
+        QDateTime time;
+        QString name;
+        QList<RecentSource> sources;
+        QString cluster;
+        bool samePath = true;
+    };
+    QString recentCopiesFilePath() const;
+    // Adds the sources of the given manifests, with the current cluster, as the most recent copy.
+    void recordRecentCopy(const QSet<int> &manifestIds);
+    void loadRecentCopies();
+    void saveRecentCopies() const;
+    QList<RecentCopy> m_recentCopies;
 
     QList<Manifest> m_manifests;
     QList<Preset> m_presets;

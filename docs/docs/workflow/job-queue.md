@@ -48,6 +48,19 @@ Before a queued job starts, you can modify its settings:
 
 The `editingQueuedJob` property indicates whether an edit is in progress, and `editedQueuedJobName` shows which job is being edited.
 
+## Recent jobs
+
+Every slice that is started, with **Start**, from the internal queue or by C-Job, is added to the recent jobs with all of its settings. Starting a job with the same settings again moves it to the top instead of adding another. Open **File → Recent Jobs…** or press **Recent…** in the Queue section to see the last 25:
+
+| Action | Description |
+|--------|-------------|
+| **Load** | Restores all settings of the job in the UI, including its frame range and selected outputs (`loadRecentJob(index)`) |
+| **Run** | Loads the job and starts slicing (`runRecentJob(index)`) |
+| **Queue** | Loads the job and adds it to the internal queue (`queueRecentJob(index)`) |
+| **Remove** / **Clear List** | Removes one job (`removeRecentJob(index)`) or all of them (`clearRecentJobs()`) |
+
+Loading is refused while a slice runs or a queued job is being edited. The list is stored as `recent-jobs.json` next to `cslice.conf` in the C-Slice settings folder, in the same job format as saved queues.
+
 ## C-Job integration
 
 C-Job is a generic job scheduler that manages job queues across multiple worker programs using a client-server architecture. When enabled, C-Slice connects to the C-Job server as a worker client.

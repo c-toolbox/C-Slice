@@ -717,6 +717,65 @@ private Q_SLOTS:
         controller.clearFinished();
         QVERIFY(controller.tasks().isEmpty());
     }
+
+    void recentCopiesAreRecordedRerunAndKept()
+    {
+        writeFile(path("source/file.dat"), "contents");
+        writeFile(path("cluster.json"), R"({"name":"recent-cluster","nodes":{"*":"remote"}})");
+        {
+            COpyController controller;
+            QVERIFY(controller.recentCopies().isEmpty());
+            QVERIFY(controller.importPresets(path("cluster.json")));
+            controller.applyPreset("recent-cluster");
+            controller.setSamePath(false);
+            controller.addDestination("*", path("copy"));
+            QVERIFY(controller.addSource(path("source")));
+            controller.startCopy();
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+            QCOMPARE(controller.failedTaskCount(), 0);
+
+            QCOMPARE(controller.recentCopies().size(), 1);
+            const QVariantMap recent = controller.recentCopies().first().toMap();
+            QCOMPARE(recent.value("name").toString(), QStringLiteral("source"));
+            QCOMPARE(recent.value("cluster").toString(), QStringLiteral("recent-cluster"));
+            QCOMPARE(recent.value("samePath").toBool(), false);
+            const QVariantList sources = recent.value("sources").toList();
+            QCOMPARE(sources.size(), 1);
+            QCOMPARE(sources.first().toMap().value("kind").toString(), QStringLiteral("folder"));
+            QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(sources.first().toMap().value("path").toString())),
+                QDir::cleanPath(path("source")));
+
+            // Copying it again from the list puts the source back and keeps a single entry.
+            controller.clearSources();
+            QVERIFY(controller.manifests().isEmpty());
+            QVERIFY(QFile::remove(path("copy/file.dat")));
+            controller.runRecentCopy(0);
+            QCOMPARE(controller.manifests().size(), 1);
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+            QCOMPARE(controller.failedTaskCount(), 0);
+            QVERIFY(QFile::exists(path("copy/file.dat")));
+            QCOMPARE(controller.recentCopies().size(), 1);
+
+            // A different source is added on top.
+            writeFile(path("single.dat"), "single");
+            controller.clearSources();
+            QVERIFY(controller.openPaths({ path("single.dat") }, "file"));
+            controller.startCopy();
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+            QCOMPARE(controller.recentCopies().size(), 2);
+            QCOMPARE(controller.recentCopies().first().toMap().value("name").toString(), QStringLiteral("single.dat"));
+        }
+
+        // The list survives a restart, and entries can be removed and cleared.
+        COpyController restarted;
+        QCOMPARE(restarted.recentCopies().size(), 2);
+        QCOMPARE(restarted.recentCopies().at(1).toMap().value("name").toString(), QStringLiteral("source"));
+        restarted.removeRecentCopy(0);
+        QCOMPARE(restarted.recentCopies().size(), 1);
+        restarted.clearRecentCopies();
+        QVERIFY(restarted.recentCopies().isEmpty());
+        QCOMPARE(COpyController().recentCopies().size(), 0);
+    }
 };
 
 int main(int argc, char **argv)

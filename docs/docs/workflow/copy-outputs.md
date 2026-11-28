@@ -39,6 +39,16 @@ Details of the destinations:
 - **Accounts**: a rule can copy with a stored account instead of your own Windows user; see [Password-protected shares](#password-protected-shares).
 - Clusters from the cluster folder are read-only in C-Opy: **Save as…** makes your own copy, or edit the file. Your working destinations, including unsaved edits, are kept between sessions.
 
+## Recent copies
+
+Every **Start copy** that queues tasks is added to the recent copies, with its sources (files, folders and manifests), the cluster and the **same path** option. Copying the same sources to the same cluster again moves the entry to the top instead of adding another. Press **Recent…** in step 1 to see the last 25:
+
+- **Load** replaces the sources that are not copying with the recent copy's sources and applies its cluster (unsaved edits of the current cluster are kept when it is the same cluster). With **Start automatically**, copying starts as usual.
+- **Copy again** loads the recent copy and starts copying.
+- Entries can be removed one by one, or all with **Clear list**.
+
+The list is kept in `recent-copies.json` next to `copy.conf`. Sources that no longer exist are reported in the log and skipped.
+
 ## Checking and deleting on the nodes
 
 Step 4 checks the planned copies before anything is copied. **Check nodes** looks at every destination of the planned copies, with the same account the copy would use:

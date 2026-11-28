@@ -49,6 +49,9 @@ namespace {
 const QString kManifestFormat = QStringLiteral("c-opy-manifest");
 const QString kRobocopyProfilesFormat = QStringLiteral("c-opy-robocopy-profiles");
 const QString kRobocopyProfilesFileName = QStringLiteral("robocopy-profiles.json");
+const QString kRecentCopiesFormat = QStringLiteral("c-opy-recent-copies");
+const QString kRecentCopiesFileName = QStringLiteral("recent-copies.json");
+constexpr int kMaxRecentCopies = 25;
 const QString kDefaultIdentifier = QStringLiteral("*");
 // Destinations of the manifest outputs without their own, ahead of the default rule; the
 // cluster file's "manifestDestinations". Stored with the output rules under this identifier.
@@ -584,6 +587,7 @@ COpyController::COpyController(QObject *parent)
     loadSettings();
     loadNodes();
     loadRobocopyProfiles();
+    loadRecentCopies();
     refreshAccounts();
     const auto libraryPresets = std::count_if(m_presets.cbegin(), m_presets.cend(), [](const Preset &preset) {
         return !preset.filePath.isEmpty();
@@ -2112,6 +2116,7 @@ void COpyController::startCopy()
         return;
     }
     int created = 0;
+    QSet<int> startedManifests;
     for (const PlannedCopy &copy : planCopies()) {
         if (!copy.skipped.isEmpty()) {
             appendLog(QStringLiteral("'%1': %2%3 skipped, %4.")
@@ -2134,6 +2139,7 @@ void COpyController::startCopy()
         task.profileArguments = findRobocopyProfile(copy.profileName)->arguments;
         task.multithreaded = usesMultithreading(profileArguments(task.profileArguments));
         m_tasks << task;
+        startedManifests.insert(copy.manifestId);
         ++created;
     }
     for (Manifest &manifest : m_manifests) {
@@ -2142,12 +2148,218 @@ void COpyController::startCopy()
 
     if (created > 0) {
         appendLog(QStringLiteral("Queued %1 copy task(s).").arg(created));
+        recordRecentCopy(startedManifests);
     } else if (!std::any_of(m_tasks.cbegin(), m_tasks.cend(), [](const CopyTask &task) { return task.status == TaskStatus::Pending; })) {
         appendLog(QStringLiteral("Nothing to copy. Choose a file, folder or manifest and a cluster first."));
     }
     Q_EMIT manifestsChanged();
     scheduleTasksChanged();
     pumpQueue();
+}
+
+QString COpyController::recentCopiesFilePath() const
+{
+    return QDir::toNativeSeparators(QDir(QFileInfo(settingsFilePath()).absolutePath()).filePath(kRecentCopiesFileName));
+}
+
+QVariantList COpyController::recentCopies() const
+{
+    QVariantList result;
+    result.reserve(m_recentCopies.size());
+    for (const RecentCopy &recent : m_recentCopies) {
+        QVariantList sources;
+        for (const RecentSource &source : recent.sources) {
+            sources << QVariantMap {
+                { QStringLiteral("kind"), source.kind },
+                { QStringLiteral("path"), QDir::toNativeSeparators(source.path) },
+            };
+        }
+        result << QVariantMap {
+            { QStringLiteral("name"), recent.name },
+            { QStringLiteral("time"), recent.time.toLocalTime().toString(Qt::ISODate) },
+            { QStringLiteral("timeText"), QLocale().toString(recent.time.toLocalTime(), QLocale::ShortFormat) },
+            { QStringLiteral("cluster"), recent.cluster },
+            { QStringLiteral("samePath"), recent.samePath },
+            { QStringLiteral("sources"), sources },
+        };
+    }
+    return result;
+}
+
+void COpyController::recordRecentCopy(const QSet<int> &manifestIds)
+{
+    RecentCopy recent;
+    recent.time = QDateTime::currentDateTimeUtc();
+    recent.cluster = m_currentPreset;
+    recent.samePath = samePath();
+    QStringList names;
+    for (const Manifest &manifest : std::as_const(m_manifests)) {
+        if (!manifestIds.contains(manifest.id)) {
+            continue;
+        }
+        const QString kind = manifest.kind == SourceKind::Manifest ? QStringLiteral("manifest")
+            : manifest.kind == SourceKind::Folder                  ? QStringLiteral("folder")
+                                                                   : QStringLiteral("file");
+        recent.sources << RecentSource { kind, QDir::cleanPath(manifest.path) };
+        names << manifest.jobName;
+    }
+    if (recent.sources.isEmpty()) {
+        return;
+    }
+    recent.name = names.size() <= 3 ? names.join(QStringLiteral(", "))
+                                    : QStringLiteral("%1 and %2 more").arg(names.mid(0, 2).join(QStringLiteral(", "))).arg(names.size() - 2);
+
+    // Copying the same sources to the same cluster again moves the entry to the top.
+    m_recentCopies.removeIf([&recent](const RecentCopy &existing) {
+        return existing.sources == recent.sources && existing.cluster == recent.cluster;
+    });
+    m_recentCopies.prepend(recent);
+    while (m_recentCopies.size() > kMaxRecentCopies) {
+        m_recentCopies.removeLast();
+    }
+    saveRecentCopies();
+    Q_EMIT recentCopiesChanged();
+}
+
+void COpyController::loadRecentCopies()
+{
+    m_recentCopies.clear();
+    const QString path = recentCopiesFilePath();
+    if (!QFileInfo::exists(path)) {
+        return;
+    }
+    QString error;
+    const QJsonObject root = readJsonObject(path, &error);
+    if (!error.isEmpty() || root.value(QStringLiteral("format")).toString() != kRecentCopiesFormat) {
+        appendLog(QStringLiteral("Ignoring recent copies in %1: %2")
+                .arg(QDir::toNativeSeparators(path), error.isEmpty() ? QStringLiteral("unknown format") : error));
+        return;
+    }
+    const QJsonArray copies = root.value(QStringLiteral("copies")).toArray();
+    for (const QJsonValue &value : copies) {
+        const QJsonObject json = value.toObject();
+        RecentCopy recent;
+        recent.time = QDateTime::fromString(json.value(QStringLiteral("time")).toString(), Qt::ISODate);
+        recent.name = json.value(QStringLiteral("name")).toString();
+        recent.cluster = json.value(QStringLiteral("cluster")).toString();
+        recent.samePath = json.value(QStringLiteral("samePath")).toBool(true);
+        const QJsonArray sources = json.value(QStringLiteral("sources")).toArray();
+        for (const QJsonValue &sourceValue : sources) {
+            const QJsonObject source = sourceValue.toObject();
+            const QString kind = source.value(QStringLiteral("kind")).toString();
+            const QString sourcePath = source.value(QStringLiteral("path")).toString();
+            if (!sourcePath.isEmpty() && (kind == QStringLiteral("file") || kind == QStringLiteral("folder") || kind == QStringLiteral("manifest"))) {
+                recent.sources << RecentSource { kind, sourcePath };
+            }
+        }
+        if (!recent.sources.isEmpty()) {
+            m_recentCopies << recent;
+        }
+        if (m_recentCopies.size() >= kMaxRecentCopies) {
+            break;
+        }
+    }
+}
+
+void COpyController::saveRecentCopies() const
+{
+    QJsonArray copies;
+    for (const RecentCopy &recent : m_recentCopies) {
+        QJsonArray sources;
+        for (const RecentSource &source : recent.sources) {
+            sources.append(QJsonObject { { QStringLiteral("kind"), source.kind }, { QStringLiteral("path"), source.path } });
+        }
+        copies.append(QJsonObject {
+            { QStringLiteral("time"), recent.time.toUTC().toString(Qt::ISODate) },
+            { QStringLiteral("name"), recent.name },
+            { QStringLiteral("cluster"), recent.cluster },
+            { QStringLiteral("samePath"), recent.samePath },
+            { QStringLiteral("sources"), sources },
+        });
+    }
+    const QString path = recentCopiesFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        qWarning() << "Could not write recent copies to" << path << ":" << file.errorString();
+        return;
+    }
+    file.write(QJsonDocument(QJsonObject {
+        { QStringLiteral("format"), kRecentCopiesFormat },
+        { QStringLiteral("version"), 1 },
+        { QStringLiteral("copies"), copies } }).toJson());
+    if (!file.commit()) {
+        qWarning() << "Could not write recent copies to" << path << ":" << file.errorString();
+    }
+}
+
+bool COpyController::loadRecentCopy(int index)
+{
+    if (index < 0 || index >= m_recentCopies.size()) {
+        return false;
+    }
+    if (m_running) {
+        appendLog(QStringLiteral("Wait for the copy to finish, or stop it, before loading a recent copy."));
+        return false;
+    }
+    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
+            return target.action == QStringLiteral("deleting");
+        })) {
+        appendLog(QStringLiteral("Deleting is still running; load the recent copy when it has finished."));
+        return false;
+    }
+
+    const RecentCopy recent = m_recentCopies.at(index);
+    // The cluster first: with auto start, opening a source starts the copy.
+    if (!recent.cluster.isEmpty()) {
+        if (presetIndex(recent.cluster) < 0) {
+            appendLog(QStringLiteral("Cluster '%1' of the recent copy no longer exists; keeping the current mapping.").arg(recent.cluster));
+        } else if (recent.cluster != m_currentPreset) {
+            applyPreset(recent.cluster);
+        }
+    }
+    setSamePath(recent.samePath);
+
+    clearSources();
+    int opened = 0;
+    for (const RecentSource &source : recent.sources) {
+        if (openPaths({ source.path }, source.kind)) {
+            ++opened;
+        }
+    }
+    appendLog(QStringLiteral("Loaded recent copy '%1': %2 of %3 source(s) opened.").arg(recent.name).arg(opened).arg(recent.sources.size()));
+    return opened > 0;
+}
+
+void COpyController::runRecentCopy(int index)
+{
+    if (!loadRecentCopy(index)) {
+        return;
+    }
+    // With auto start, opening the sources has already started the copy.
+    if (!m_autoStart) {
+        startCopy();
+    }
+}
+
+void COpyController::removeRecentCopy(int index)
+{
+    if (index < 0 || index >= m_recentCopies.size()) {
+        return;
+    }
+    m_recentCopies.removeAt(index);
+    saveRecentCopies();
+    Q_EMIT recentCopiesChanged();
+}
+
+void COpyController::clearRecentCopies()
+{
+    if (m_recentCopies.isEmpty()) {
+        return;
+    }
+    m_recentCopies.clear();
+    saveRecentCopies();
+    Q_EMIT recentCopiesChanged();
 }
 
 void COpyController::stopCopy()

@@ -18,6 +18,7 @@
 #include <QVariantMap>
 #include <QVariantList>
 #include <QLocalSocket>
+#include <QDateTime>
 #include <QJsonObject>
 #include <QTimer>
 #include <QUuid>
@@ -161,6 +162,10 @@ class SliceController : public QObject {
     Q_PROPERTY(QStringList internalQueueStatuses READ internalQueueStatuses NOTIFY internalQueueChanged)
     Q_PROPERTY(bool editingQueuedJob READ isEditingQueuedJob NOTIFY editingQueuedJobChanged)
     Q_PROPERTY(QString editedQueuedJobName READ editedQueuedJobName NOTIFY editingQueuedJobChanged)
+    // Most recent first. Each: { name, time (ISO 8601), configuration, inputType, input,
+    // output, codec, mappingMode, frames }. Every launched slice is added (or moved to the top).
+    Q_PROPERTY(QVariantList recentJobs READ recentJobs NOTIFY recentJobsChanged)
+    Q_PROPERTY(QString recentJobsFilePath READ recentJobsFilePath CONSTANT)
 
 public:
     struct JobInfo;
@@ -515,6 +520,18 @@ public:
     Q_INVOKABLE bool isCJobConnected() const;
     Q_INVOKABLE bool submitToCJob(const QString &jobId);  // Submit to C-Job server
 
+    // Recent jobs: every launched slice, kept in recent-jobs.json next to the settings file.
+    QVariantList recentJobs() const;
+    QString recentJobsFilePath() const;
+    // Applies the recent job's settings to the UI. Refused while running or editing a queued job.
+    Q_INVOKABLE bool loadRecentJob(int index);
+    // Loads the recent job, then launches it.
+    Q_INVOKABLE void runRecentJob(int index);
+    // Loads the recent job, then adds it to the internal queue.
+    Q_INVOKABLE void queueRecentJob(int index);
+    Q_INVOKABLE void removeRecentJob(int index);
+    Q_INVOKABLE void clearRecentJobs();
+
 Q_SIGNALS:
     void configurationChanged();
     void configStatusChanged();
@@ -597,6 +614,7 @@ Q_SIGNALS:
     void internalQueueRunningChanged();
     void runningJobIndexChanged();
     void editingQueuedJobChanged();
+    void recentJobsChanged();
 
 private:
     QStringList buildArguments(bool verifyOnly = false) const;
@@ -972,6 +990,16 @@ private:
     void reportCJobResult(const QString &jobId, const QString &status);
     int queueIndexOf(const QString &jobId) const;
     int nextPendingQueueIndex() const;
+
+    struct RecentJob {
+        QDateTime time;
+        JobInfo job;
+    };
+    // Adds the current settings as the most recent job; an equal earlier entry moves up.
+    void recordRecentJob();
+    void loadRecentJobs();
+    void saveRecentJobs() const;
+    QList<RecentJob> m_recentJobs;
 };
 
 #endif // CSLICE_SLICECONTROLLER_H
