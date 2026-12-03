@@ -97,6 +97,7 @@ class SliceController : public QObject {
     Q_PROPERTY(QString libxTune READ libxTune WRITE setLibxTune NOTIFY libxTuneChanged)
     Q_PROPERTY(QString codecProfiles READ codecProfiles WRITE setCodecProfiles NOTIFY codecProfilesChanged)
     Q_PROPERTY(QString codecTileWidths READ codecTileWidths WRITE setCodecTileWidths NOTIFY codecTileWidthsChanged)
+    Q_PROPERTY(QString codecMaxBitrates READ codecMaxBitrates WRITE setCodecMaxBitrates NOTIFY codecMaxBitratesChanged)
     Q_PROPERTY(QString nvencTune READ nvencTune WRITE setNvencTune NOTIFY nvencTuneChanged)
     Q_PROPERTY(bool nvencHardwareFrames READ nvencHardwareFrames WRITE setNvencHardwareFrames NOTIFY nvencHardwareFramesChanged)
     Q_PROPERTY(int encodingBitDepth READ encodingBitDepth WRITE setEncodingBitDepth NOTIFY encodingBitDepthChanged)
@@ -332,6 +333,12 @@ public:
     // codec has no tile width setting.
     Q_INVOKABLE QString codecTileWidthFor(const QString &codec) const;
     Q_INVOKABLE void setCodecTileWidthFor(const QString &codec, const QString &tileWidth);
+    // Frame size cap chosen per codec (software APV), as "Codec=MB/s;..."; 0 is no cap.
+    QString codecMaxBitrates() const;
+    void setCodecMaxBitrates(const QString &codecMaxBitrates);
+    Q_INVOKABLE int codecMaxBitrateFor(const QString &codec) const;
+    Q_INVOKABLE void setCodecMaxBitrateFor(const QString &codec, int maxBitrateMBps);
+    Q_INVOKABLE bool hasMaxBitrateForCodec(const QString &codec) const;
 
     QString nvencTune() const;
     void setNvencTune(const QString &nvencTune);
@@ -398,7 +405,7 @@ public:
     // its startup settings. setCodec() only changes the codec.
     Q_INVOKABLE void selectCodec(const QString &codec);
     Q_INVOKABLE QString codecStartupSettingsPath() const;
-    // { codec: { "preset", "tune", "quality", "profile", "tileWidth", "bitDepth",
+    // { codec: { "preset", "tune", "quality", "maxBitrateMBps", "profile", "tileWidth", "bitDepth",
     //            "nvencHardwareFrames", "gopSizeSeconds", "useOnlyIframes", "parameterFile" } }
     // with only the fields that apply to each codec.
     Q_INVOKABLE QVariantMap codecStartupSettings() const;
@@ -406,6 +413,9 @@ public:
     // The current encoding values as startup settings of the current codec.
     Q_INVOKABLE QVariantMap currentCodecStartupSettings() const;
     Q_INVOKABLE bool saveCodecStartupSettings(const QVariantMap &settings);
+    // Saves the current encoding values as the startup settings of the current codec.
+    // The startup codec and the settings of the other codecs are not changed.
+    Q_INVOKABLE bool saveCurrentCodecStartupSettings();
     Q_INVOKABLE QString saveEncodingConfigDocument(const QString &path, const QVariantMap &document);
 
     // Output path config (data/output-paths): the folder and file name suffix of each SGCT
@@ -573,6 +583,7 @@ Q_SIGNALS:
     void libxTuneChanged();
     void codecProfilesChanged();
     void codecTileWidthsChanged();
+    void codecMaxBitratesChanged();
     void nvencTuneChanged();
     void nvencHardwareFramesChanged();
     void encodingBitDepthChanged();
@@ -701,6 +712,7 @@ private:
         QString nvencTune;
         QString codecProfile;  // ProRes profile, APV chroma format or HAP format; empty for none
         QString tileWidth;      // APV tile width in pixels or "auto"; empty for codecs without tiles
+        int maxBitrateMBps = 0; // APV frame size cap in MB/s; 0 for none
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;
         int constantQuality = 23;
@@ -789,6 +801,7 @@ private:
     QString m_libxTune = QStringLiteral("fastdecode");
     QString m_codecProfiles;
     QString m_codecTileWidths;
+    QString m_codecMaxBitrates;
     QString m_nvencTune = QStringLiteral("High quality");
     bool m_nvencHardwareFrames = false;
     int m_encodingBitDepth = 8;
@@ -919,6 +932,7 @@ public:
         QString libxTune;
         QString codecProfiles;
         QString codecTileWidths;
+        QString codecMaxBitrates;
         QString nvencTune;
         bool nvencHardwareFrames = false;
         int encodingBitDepth = 8;

@@ -86,6 +86,7 @@
         "APV": {
             "preset": "fast",
             "quality": 32,
+            "maxBitrateMBps": 0,
             "profile": "422",
             "tileWidth": "auto",
             "bitDepth": 10,

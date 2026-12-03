@@ -223,6 +223,9 @@ Dialog {
         if (encoding.tileWidth !== undefined && helpers.tileWidthModel(codec).indexOf(encoding.tileWidth) < 0) {
             delete encoding.tileWidth
         }
+        if (encoding.maxBitrateMBps !== undefined && !helpers.hasMaxBitrate(codec)) {
+            delete encoding.maxBitrateMBps
+        }
         if (encoding.bitDepth !== undefined) {
             if (!helpers.supportsEncodingBitDepth(codec)) {
                 delete encoding.bitDepth
@@ -256,6 +259,7 @@ Dialog {
         }
         case "profile": return controller.codecProfileFor(codec)
         case "tileWidth": return controller.codecTileWidthFor(codec)
+        case "maxBitrateMBps": return controller.codecMaxBitrateFor(codec)
         case "preset": return helpers.isNvencCodec(codec) ? controller.nvencPreset : controller.softwarePreset
         case "tune": return helpers.tuneValue(codec)
         case "bitDepth": return helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
@@ -287,6 +291,7 @@ Dialog {
         if (helpers.isTuneCodec(codec)) encoding.tune = helpers.tuneValue(codec)
         if (helpers.profileModel(codec).length > 0) encoding.profile = controller.codecProfileFor(codec)
         if (helpers.tileWidthModel(codec).length > 0) encoding.tileWidth = controller.codecTileWidthFor(codec)
+        if (helpers.hasMaxBitrate(codec)) encoding.maxBitrateMBps = controller.codecMaxBitrateFor(codec)
         if (helpers.supportsEncodingBitDepth(codec)) encoding.bitDepth = helpers.bitDepthAt(codec, helpers.bitDepthIndex(codec, controller.encodingBitDepth))
         if (helpers.isNvencCodec(codec)) encoding.nvencHardwareFrames = controller.nvencHardwareFrames
         if (helpers.hasGop(codec)) {
@@ -409,7 +414,7 @@ Dialog {
         nameField.text = encoding ? encoding.name : ""
         const codec = currentCodec()
 
-        for (const check of [ codecSet, containerSet, qualitySet, presetSet, tuneSet, profileSet, tileWidthSet, bitDepthSet,
+        for (const check of [ codecSet, containerSet, qualitySet, presetSet, tuneSet, profileSet, tileWidthSet, maxBitrateSet, bitDepthSet,
                               nvencHardwareFramesSet, gopSet, iframesSet, parameterFileSet ]) {
             check.checked = hasField(check.key)
         }
@@ -421,6 +426,7 @@ Dialog {
         tuneCombo.currentIndex = tuneCombo.model.indexOf(fieldValue("tune", uiDefault("tune")))
         profileCombo.currentIndex = Math.max(0, profileCombo.model.indexOf(fieldValue("profile", uiDefault("profile"))))
         tileWidthCombo.currentIndex = Math.max(0, tileWidthCombo.model.indexOf(fieldValue("tileWidth", uiDefault("tileWidth"))))
+        maxBitrateSpin.value = fieldValue("maxBitrateMBps", uiDefault("maxBitrateMBps"))
         bitDepthCombo.currentIndex = helpers.bitDepthIndex(codec, fieldValue("bitDepth", controller.encodingBitDepth))
         nvencHardwareFramesCheck.checked = fieldValue("nvencHardwareFrames", controller.nvencHardwareFrames)
         gopSpin.value = Math.round(fieldValue("gopSizeSeconds", controller.gopSizeSeconds) * 10)
@@ -624,6 +630,22 @@ Dialog {
                             enabled: tileWidthSet.checked
                             model: dialog.helpers ? dialog.helpers.tileWidthModel(dialog.currentCodec()) : []
                             onActivated: dialog.setField("tileWidth", currentText)
+                        }
+
+                        Label { text: qsTr("Max data rate (MB/s)"); visible: maxBitrateSpin.visible }
+                        FieldCheck { id: maxBitrateSet; key: "maxBitrateMBps"; visible: maxBitrateSpin.visible }
+                        SpinBox {
+                            id: maxBitrateSpin
+                            visible: dialog.helpers ? dialog.helpers.hasMaxBitrate(dialog.currentCodec()) : false
+                            enabled: maxBitrateSet.checked
+                            from: 0
+                            to: 100000
+                            stepSize: 10
+                            editable: true
+                            onValueModified: dialog.setField("maxBitrateMBps", value)
+                            ToolTip.text: qsTr("Frames larger than this rate allows at the output frame rate are encoded again at a higher QP until they fit. 0 is no cap.")
+                            ToolTip.visible: hovered
+                            ToolTip.delay: Kirigami.Units.toolTipDelay
                         }
 
                         Label { text: qsTr("Bit depth"); visible: bitDepthCombo.visible }

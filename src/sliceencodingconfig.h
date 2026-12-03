@@ -27,6 +27,7 @@ struct EncodingProfile {
     std::optional<QString> tune;           // libx264/libx265 tune or NVENC tune, depending on codec
     std::optional<QString> profile;        // ProRes profile, APV chroma format or HAP format
     std::optional<QString> tileWidth;       // APV tile width in pixels, or "auto"
+    std::optional<int> maxBitrateMBps;     // APV frame size cap in MB/s, 0 for none
     std::optional<QString> parameterFile;  // empty string clears the UI parameter file
     std::optional<int> quality;            // CRF, CQ, QScale or QP, depending on codec (see qualityRangeForCodec)
     std::optional<int> bitDepth;
@@ -66,6 +67,14 @@ QStringList tileWidthsForCodec(const QString &codec);
 // Returns tileWidth when it is valid for the codec, otherwise "auto" (empty when the codec
 // has no tile setting).
 QString resolvedTileWidth(const QString &codec, const QString &tileWidth);
+
+// True when the codec takes a frame size cap (software APV): frames larger than the data
+// rate in MB/s (1,000,000 bytes) at the output frame rate are encoded again at a higher QP.
+bool hasMaxBitrateForCodec(const QString &codec);
+constexpr int maxBitrateLimitMBps = 100000;
+
+// maxBitrateMBps within 0..maxBitrateLimitMBps, or 0 when the codec takes no cap.
+int resolvedMaxBitrate(const QString &codec, int maxBitrateMBps);
 
 // Encoding bit depths the codec supports, the default first. Empty when the bit depth
 // is fixed by the codec.

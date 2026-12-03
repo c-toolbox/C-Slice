@@ -173,6 +173,15 @@ Dialog {
         if (root.controller) {
             codecSettings = root.controller.codecStartupSettings()
             codecSettingsRevision++
+            selectCodecPage(root.controller.codec)
+        }
+    }
+
+    // Shows the codec on the Codecs page, e.g. the one in use in the main window.
+    function selectCodecPage(codec) {
+        const index = codecPageCombo.model.indexOf(codec)
+        if (index >= 0) {
+            codecPageCombo.currentIndex = index
         }
     }
 
@@ -369,6 +378,7 @@ Dialog {
             values["NvencHardwareFrames"] = root.controller.nvencHardwareFrames
             values["CodecProfiles"] = root.controller.codecProfiles
             values["CodecTileWidths"] = root.controller.codecTileWidths
+            values["CodecMaxBitrates"] = root.controller.codecMaxBitrates
             values["EncodingBitDepth"] = root.controller.encodingBitDepth
             values["CRF"] = root.controller.crf
             values["CQ"] = root.controller.cq
@@ -899,6 +909,23 @@ Dialog {
                         visible: root.hasCodecField("quality")
                         text: root.qualityHint(root.editedCodec)
                     }
+                    RowLayout {
+                        Kirigami.FormData.label: qsTr("Max data rate:")
+                        visible: root.hasCodecField("maxBitrateMBps")
+                        SpinBox {
+                            id: codecMaxBitrateSpin
+                            editable: true
+                            from: 0
+                            to: 100000
+                            stepSize: 10
+                            onValueModified: root.setCodecField("maxBitrateMBps", value)
+                        }
+                        Label { text: qsTr("MB/s") }
+                    }
+                    HintLabel {
+                        visible: root.hasCodecField("maxBitrateMBps")
+                        text: qsTr("Frames larger than this rate allows at the output frame rate are encoded again at QP +3, +6, ... (at most 63) until they fit; frames under the cap are not changed. MB is 1,000,000 bytes. 0 is no cap.")
+                    }
                     ComboBox {
                         id: codecBitDepthCombo
                         Kirigami.FormData.label: qsTr("Bit depth:")
@@ -1045,6 +1072,9 @@ Dialog {
         }
         if (values.quality !== undefined) {
             codecQualitySpin.value = values.quality
+        }
+        if (values.maxBitrateMBps !== undefined) {
+            codecMaxBitrateSpin.value = values.maxBitrateMBps
         }
         if (values.bitDepth !== undefined) {
             codecBitDepthCombo.currentIndex = Math.max(0, bitDepthModel(codec).indexOf(values.bitDepth))

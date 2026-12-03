@@ -379,6 +379,16 @@ Kirigami.ApplicationWindow {
         return controller.codecTileWidths !== undefined ? controller.codecTileWidthFor(codec) : ""
     }
 
+    // Frame size cap in MB/s (software APV); 0 is no cap.
+    function hasMaxBitrate(codec) {
+        return controller.hasMaxBitrateForCodec(codec)
+    }
+
+    // Reading codecMaxBitrates makes bindings update when it changes.
+    function maxBitrateValue(codec) {
+        return controller.codecMaxBitrates !== undefined ? controller.codecMaxBitrateFor(codec) : 0
+    }
+
     function profileLabel(codec) {
         if (codec === "ProRes") {
             return qsTr("ProRes profile")
@@ -2308,6 +2318,16 @@ Kirigami.ApplicationWindow {
                                     text: controller.outputContainerSuffix
                                     opacity: 0.7
                                 }
+                                ToolButton {
+                                    icon.name: "document-save"
+                                    icon.color: Kirigami.Theme.textColor
+                                    display: AbstractButton.IconOnly
+                                    text: qsTr("Save as %1 startup settings").arg(controller.codec)
+                                    ToolTip.text: qsTr("Save the encoding values shown here as the startup settings of %1. The startup codec and the other codecs are not changed.").arg(controller.codec)
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: Kirigami.Units.toolTipDelay
+                                    onClicked: controller.saveCurrentCodecStartupSettings()
+                                }
                             }
 
                             FormLabel { text: qsTr("Frame rate"); visible: isMovieCodec(controller.codec); enabled: encodingActive }
@@ -2421,6 +2441,34 @@ Kirigami.ApplicationWindow {
                                 to: qualityRange(controller.codec).max
                                 value: qualityValue(controller.codec)
                                 onValueModified: setQualityValue(controller.codec, value)
+                            }
+
+                            FormLabel { text: qsTr("Max data rate"); visible: hasMaxBitrate(controller.codec); enabled: encodingActive }
+                            RowLayout {
+                                visible: hasMaxBitrate(controller.codec)
+                                enabled: encodingActive
+                                spacing: Kirigami.Units.smallSpacing
+
+                                SpinBox {
+                                    id: maxBitrateSpin
+                                    from: 0
+                                    to: 100000
+                                    stepSize: 10
+                                    editable: true
+                                    value: maxBitrateValue(controller.codec)
+                                    onValueModified: controller.setCodecMaxBitrateFor(controller.codec, value)
+                                    ToolTip.text: qsTr("Caps the data rate of every output file, to keep playback within what the storage and decoder can sustain. Frames are encoded at the QP above; a frame larger than this rate allows at the output frame rate is encoded again at QP +3, +6, ... (at most 63) until it fits. Frames under the cap are not changed. MB is 1,000,000 bytes. 0 is no cap.")
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: Kirigami.Units.toolTipDelay
+                                }
+                                Label { text: qsTr("MB/s") }
+                                Label {
+                                    readonly property double fps: controller.frameRateNum > 0 ? controller.frameRateDen / controller.frameRateNum : 0
+                                    text: maxBitrateSpin.value === 0
+                                        ? qsTr("No cap")
+                                        : (fps > 0 ? qsTr("%1 MB per frame at %2 fps").arg((maxBitrateSpin.value / fps).toFixed(2)).arg(+fps.toFixed(3)) : "")
+                                    opacity: 0.7
+                                }
                             }
 
                             FormLabel { text: qsTr("GOP Size"); visible: hasGop(controller.codec); enabled: encodingActive }

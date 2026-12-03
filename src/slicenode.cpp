@@ -83,6 +83,7 @@ struct EncodingSettings {
     int encodingBitDepth = 8;
     std::string codecProfile;
     std::string tileWidth;
+    int maxBitrateMBps = 0;
     std::string parameterFile;
     bool useOnlyIframes = false;
     int gopSize = 1;
@@ -756,6 +757,9 @@ bool parseEncodingArgument(const std::vector<std::string> &arguments, size_t &i,
     }
     else if (arg == "-tile-width" && hasValue(arguments, i)) {
         settings.tileWidth = arguments[++i];
+    }
+    else if (arg == "-max-bitrate-mbps" && hasValue(arguments, i)) {
+        settings.maxBitrateMBps = std::max(0, toInt(arguments[++i], settings.maxBitrateMBps));
     }
     else if (arg == "-parameterFile" && hasValue(arguments, i)) {
         settings.parameterFile = arguments[++i];
@@ -1796,6 +1800,7 @@ void initializeEncoders()
         options.encodingBitDepth = encoding.encodingBitDepth;
         options.codecProfile = encoding.codecProfile;
         options.tileWidth = encoding.tileWidth;
+        options.maxBitrateMBps = encoding.maxBitrateMBps;
         options.parameterFile = encoding.parameterFile;
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;

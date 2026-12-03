@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace CSlice {
@@ -135,6 +136,17 @@ QString resolvedTileWidth(const QString &codec, const QString &tileWidth)
     return sizes.contains(value) ? value : sizes.first();
 }
 
+bool hasMaxBitrateForCodec(const QString &codec)
+{
+    // apv_vulkan buffers frames, so they cannot be encoded again.
+    return normalizedCodec(codec) == QStringLiteral("apv");
+}
+
+int resolvedMaxBitrate(const QString &codec, int maxBitrateMBps)
+{
+    return hasMaxBitrateForCodec(codec) ? std::clamp(maxBitrateMBps, 0, maxBitrateLimitMBps) : 0;
+}
+
 QList<int> bitDepthsForCodec(const QString &codec)
 {
     const QString normalized = normalizedCodec(codec);
@@ -212,6 +224,7 @@ EncodingConfig EncodingConfig::load(const QString &filePath)
         profile.tune = optionalString(object, QStringLiteral("tune"));
         profile.profile = optionalString(object, QStringLiteral("profile"));
         profile.tileWidth = optionalString(object, QStringLiteral("tileWidth"));
+        profile.maxBitrateMBps = optionalInt(object, QStringLiteral("maxBitrateMBps"));
         profile.parameterFile = optionalString(object, QStringLiteral("parameterFile"));
         profile.quality = optionalInt(object, QStringLiteral("quality"));
         profile.bitDepth = optionalInt(object, QStringLiteral("bitDepth"));
@@ -248,6 +261,17 @@ EncodingConfig EncodingConfig::load(const QString &filePath)
                 else if (!sizes.contains(profile.tileWidth->toLower())) {
                     config.m_errors << QStringLiteral("Encoding '%1': tileWidth '%2' is not valid for %3 (%4); '%5' is used.")
                         .arg(profile.name, *profile.tileWidth, codec, sizes.join(QStringLiteral(", ")), sizes.first());
+                }
+            }
+            if (profile.maxBitrateMBps && *profile.maxBitrateMBps != 0) {
+                if (!hasMaxBitrateForCodec(codec)) {
+                    config.m_errors << QStringLiteral("Encoding '%1': %2 has no frame size cap; maxBitrateMBps %3 is ignored.")
+                        .arg(profile.name, codec).arg(*profile.maxBitrateMBps);
+                }
+                else if (*profile.maxBitrateMBps < 0 || *profile.maxBitrateMBps > maxBitrateLimitMBps) {
+                    config.m_errors << QStringLiteral("Encoding '%1': maxBitrateMBps %2 is outside 0..%3; %4 is used.")
+                        .arg(profile.name).arg(*profile.maxBitrateMBps).arg(maxBitrateLimitMBps)
+                        .arg(resolvedMaxBitrate(codec, *profile.maxBitrateMBps));
                 }
             }
             if (profile.bitDepth) {

@@ -138,6 +138,16 @@ constexpr int apvMinTileHeight = 128;
 constexpr int apvMaxTileGrid = 20;
 constexpr int apvMaxTileGridExtended = 64;
 
+// The frame size cap raises the liboapv QP in these steps; 3 makes heavy frames about
+// 15-20% smaller per step.
+constexpr int apvMaxQp = 63;
+constexpr int apvFrameSizeCapQpStep = 3;
+
+double megabytes(std::int64_t bytes)
+{
+    return static_cast<double>(bytes) / 1e6;
+}
+
 int apvTileCount(int frameSize, int tileSize)
 {
     return (frameSize + tileSize - 1) / tileSize;
@@ -370,6 +380,11 @@ void SliceEncoder::setTileWidth(std::string tileSize)
     m_tileWidth = std::move(tileSize);
 }
 
+void SliceEncoder::setMaxBitrateMBps(int megabytesPerSecond)
+{
+    m_maxBitrateMBps = std::max(0, megabytesPerSecond);
+}
+
 void SliceEncoder::setParameterFile(std::filesystem::path filePath)
 {
     m_parameterFile = std::move(filePath);
@@ -487,6 +502,16 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
         if (!setupHardwareFrames(AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN, 0, "Vulkan")) {
             av_dict_free(&codecOptions);
             return false;
+        }
+    }
+
+    if (m_frameSizeCapActive) {
+        // avcodec_open2 removes the options it uses; the cap encoders are opened with the same ones.
+        av_dict_copy(&m_frameSizeCapOptions, codecOptions, 0);
+        // A parameter file may have replaced the QP.
+        if (const AVDictionaryEntry *qp = av_dict_get(codecOptions, "qp", nullptr, 0)) {
+            m_frameSizeCapBaseQp = m_frameSizeCapHighestQp = std::clamp(std::atoi(qp->value), 0, apvMaxQp);
+            m_frameSizeCapActive = m_frameSizeCapBaseQp < apvMaxQp;
         }
     }
 
@@ -793,6 +818,9 @@ bool SliceEncoder::encodeFrame(AVFrame *frame)
         if (m_packet->duration <= 0) {
             m_packet->duration = 1;
         }
+        if (frame && m_frameSizeCapActive) {
+            applyFrameSizeCap(frame);
+        }
         av_packet_rescale_ts(m_packet, m_codecContext->time_base, m_stream->time_base);
         m_packet->stream_index = m_stream->index;
         ret = av_interleaved_write_frame(m_formatContext, m_packet);
@@ -806,8 +834,123 @@ bool SliceEncoder::encodeFrame(AVFrame *frame)
     return true;
 }
 
+// Encodes the frame again at QP +3, +6, ... (at most 63) while its packet in m_packet is
+// larger than the cap. Frames under the cap keep the packet of the configured QP. When the
+// cap cannot be applied it is switched off and m_packet is written as it is.
+void SliceEncoder::applyFrameSizeCap(const AVFrame *frame)
+{
+    if (m_packet->pts != frame->pts) {
+        disableFrameSizeCap("the encoder returned a packet for another frame");
+        return;
+    }
+    ++m_frameSizeCapFrames;
+    if (m_packet->size <= m_frameSizeCapBytes) {
+        return;
+    }
+
+    ++m_frameSizeCapFramesOver;
+    m_frameSizeCapLargestBase = std::max<std::int64_t>(m_frameSizeCapLargestBase, m_packet->size);
+    int qp = m_frameSizeCapBaseQp;
+    while (m_frameSizeCapActive && m_packet->size > m_frameSizeCapBytes && qp < apvMaxQp) {
+        const int nextQp = std::min(apvMaxQp, qp + apvFrameSizeCapQpStep);
+        AVCodecContext *context = frameSizeCapContext(nextQp);
+        if (!context) {
+            break;
+        }
+        int ret = avcodec_send_frame(context, frame);
+        if (ret >= 0) {
+            ret = avcodec_receive_packet(context, m_frameSizeCapPacket);
+        }
+        if (ret == AVERROR(EAGAIN)) {
+            disableFrameSizeCap(std::format("the encoder for QP {} held the frame back", nextQp));
+            break;
+        }
+        if (ret < 0) {
+            disableFrameSizeCap(std::format("encoding at QP {} failed: {}", nextQp, av_err2str(ret)));
+            break;
+        }
+        qp = nextQp;
+        av_packet_unref(m_packet);
+        av_packet_move_ref(m_packet, m_frameSizeCapPacket);
+        if (m_packet->duration <= 0) {
+            m_packet->duration = 1;
+        }
+    }
+    m_frameSizeCapHighestQp = std::max(m_frameSizeCapHighestQp, qp);
+    if (m_packet->size > m_frameSizeCapBytes) {
+        ++m_frameSizeCapFramesStillOver;
+    }
+}
+
+// The encoder for a raised QP: the same codec and options as the main one except "qp".
+AVCodecContext *SliceEncoder::frameSizeCapContext(int qp)
+{
+    if (const auto it = m_frameSizeCapContexts.find(qp); it != m_frameSizeCapContexts.end()) {
+        return it->second;
+    }
+
+    const AVCodec *codec = m_codecContext->codec;
+    AVCodecContext *context = avcodec_alloc_context3(codec);
+    if (!context) {
+        disableFrameSizeCap(std::format("could not allocate the encoder for QP {}", qp));
+        return nullptr;
+    }
+    // Only the fields setupCodec sets before avcodec_open2.
+    context->width = m_codecContext->width;
+    context->height = m_codecContext->height;
+    context->pix_fmt = m_codecContext->pix_fmt;
+    context->time_base = m_codecContext->time_base;
+    context->framerate = m_codecContext->framerate;
+    context->sample_aspect_ratio = m_codecContext->sample_aspect_ratio;
+    context->thread_count = m_codecContext->thread_count;
+    context->flags = m_codecContext->flags;
+    context->gop_size = m_codecContext->gop_size;
+    context->max_b_frames = m_codecContext->max_b_frames;
+
+    AVDictionary *options = nullptr;
+    av_dict_copy(&options, m_frameSizeCapOptions, 0);
+    av_dict_set(&options, "qp", toString(qp).c_str(), 0);
+    const int ret = avcodec_open2(context, codec, &options);
+    av_dict_free(&options);
+    if (ret < 0) {
+        avcodec_free_context(&context);
+        disableFrameSizeCap(std::format("could not open the encoder for QP {}: {}", qp, av_err2str(ret)));
+        return nullptr;
+    }
+
+    // The stream header is written from the main encoder, so frames of other QPs may only be
+    // mixed in when their encoder gives the same header.
+    const bool sameExtradata = context->extradata_size == m_codecContext->extradata_size
+        && (context->extradata_size == 0
+            || std::memcmp(context->extradata, m_codecContext->extradata, static_cast<size_t>(context->extradata_size)) == 0);
+    if (!sameExtradata) {
+        avcodec_free_context(&context);
+        disableFrameSizeCap(std::format("the encoder for QP {} gives a different stream header", qp));
+        return nullptr;
+    }
+
+    std::fprintf(stderr, "APV frame size cap: opened encoder for QP %d\n", qp);
+    m_frameSizeCapContexts.emplace(qp, context);
+    return context;
+}
+
+void SliceEncoder::disableFrameSizeCap(const std::string &reason)
+{
+    m_frameSizeCapActive = false;
+    std::fprintf(stderr, "Warning: APV frame size cap switched off: %s; the remaining frames are encoded at QP %d only\n",
+        reason.c_str(), m_frameSizeCapBaseQp);
+}
+
 bool SliceEncoder::allocateBuffers()
 {
+    if (m_frameSizeCapActive) {
+        m_frameSizeCapPacket = av_packet_alloc();
+        if (!m_frameSizeCapPacket) {
+            std::fprintf(stderr, "Could not allocate packet\n");
+            return false;
+        }
+    }
+
     m_packet = av_packet_alloc();
     if (!m_packet) {
         std::fprintf(stderr, "Could not allocate packet\n");
@@ -1103,6 +1246,24 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         }
         else {
             std::fprintf(stderr, "APV tile size: chosen by the encoder\n");
+        }
+
+        if (m_maxBitrateMBps > 0) {
+            if (isVulkanApv) {
+                std::fprintf(stderr, "Warning: the APV frame size cap is not supported by apv_vulkan; no cap is applied\n");
+            }
+            else if (m_constantQuality < 0) {
+                std::fprintf(stderr, "Warning: the APV frame size cap needs a QP; no cap is applied\n");
+            }
+            else {
+                const double fps = static_cast<double>(m_outputFrameRateDen) / static_cast<double>(m_outputFrameRateNum);
+                m_frameSizeCapBytes = static_cast<std::int64_t>(static_cast<double>(m_maxBitrateMBps) * 1e6 / fps);
+                m_frameSizeCapBaseQp = std::clamp(m_constantQuality, 0, apvMaxQp);
+                m_frameSizeCapHighestQp = m_frameSizeCapBaseQp;
+                m_frameSizeCapActive = m_frameSizeCapBaseQp < apvMaxQp;
+                std::fprintf(stderr, "APV frame size cap: %d MB/s, %.2f MB per frame at %.3f fps; larger frames are encoded again at QP +%d steps up to %d\n",
+                    m_maxBitrateMBps, megabytes(m_frameSizeCapBytes), fps, apvFrameSizeCapQpStep, apvMaxQp);
+            }
         }
     }
 #endif
@@ -1484,6 +1645,30 @@ void SliceEncoder::cleanup()
         encodeFrame(nullptr);
         av_write_trailer(m_formatContext);
     }
+
+    if (m_frameSizeCapBytes > 0 && m_frameSizeCapFrames > 0) {
+        std::fprintf(stderr, "APV frame size cap: %d of %d frames were over %.2f MB at QP %d",
+            m_frameSizeCapFramesOver, m_frameSizeCapFrames, megabytes(m_frameSizeCapBytes), m_frameSizeCapBaseQp);
+        if (m_frameSizeCapFramesOver > 0) {
+            std::fprintf(stderr, " (largest %.2f MB); highest QP used %d; %d frames still over the cap",
+                megabytes(m_frameSizeCapLargestBase), m_frameSizeCapHighestQp, m_frameSizeCapFramesStillOver);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    for (auto &[qp, context] : m_frameSizeCapContexts) {
+        avcodec_free_context(&context);
+    }
+    m_frameSizeCapContexts.clear();
+    av_dict_free(&m_frameSizeCapOptions);
+    if (m_frameSizeCapPacket) {
+        av_packet_free(&m_frameSizeCapPacket);
+    }
+    m_frameSizeCapBytes = 0;
+    m_frameSizeCapActive = false;
+    m_frameSizeCapFrames = 0;
+    m_frameSizeCapFramesOver = 0;
+    m_frameSizeCapFramesStillOver = 0;
+    m_frameSizeCapLargestBase = 0;
 
     if (m_formatContext && !(m_formatContext->oformat->flags & AVFMT_NOFILE) && m_formatContext->pb) {
         avio_closep(&m_formatContext->pb);

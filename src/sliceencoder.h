@@ -26,7 +26,9 @@ extern "C" {
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -59,6 +61,9 @@ public:
     // APV tile width in pixels; the tile height is chosen for the frame. Empty or "auto"
     // chooses the whole tile size.
     void setTileWidth(std::string tileWidth);
+    // Software APV (liboapv) only: frames larger than this data rate at the output frame
+    // rate are encoded again at a higher QP until they fit. MB is 1,000,000 bytes; 0 is no cap.
+    void setMaxBitrateMBps(int megabytesPerSecond);
     void setParameterFile(std::filesystem::path filePath);
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
@@ -82,6 +87,9 @@ private:
     bool flushFilterGraph();
     bool convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, const unsigned char *pixels);
     bool encodeFrame(AVFrame *frame);
+    void applyFrameSizeCap(const AVFrame *frame);
+    AVCodecContext *frameSizeCapContext(int qp);
+    void disableFrameSizeCap(const std::string &reason);
     bool allocateBuffers();
     bool setupCodec(unsigned int maxEncoderThreads, AVDictionary **codecOptions);
     bool setupHardwareFrames(AVHWDeviceType deviceType, AVPixelFormat hardwareFormat, int initialPoolSize, const char *label);
@@ -121,6 +129,19 @@ private:
     std::string m_nvencTune = "hq";
     std::string m_codecProfile;
     std::string m_tileWidth;
+    int m_maxBitrateMBps = 0;
+    // Frame size cap state (liboapv): one extra encoder per raised QP, opened on first use.
+    std::int64_t m_frameSizeCapBytes = 0;
+    bool m_frameSizeCapActive = false;
+    int m_frameSizeCapBaseQp = 0;
+    AVDictionary *m_frameSizeCapOptions = nullptr;
+    std::map<int, AVCodecContext *> m_frameSizeCapContexts;
+    AVPacket *m_frameSizeCapPacket = nullptr;
+    int m_frameSizeCapFrames = 0;
+    int m_frameSizeCapFramesOver = 0;
+    int m_frameSizeCapFramesStillOver = 0;
+    int m_frameSizeCapHighestQp = 0;
+    std::int64_t m_frameSizeCapLargestBase = 0;
     bool m_nvencHardwareFrames = false;
     bool m_usingNvencHardwareFrames = false;
     // True whenever frames are uploaded into m_encoderHardwareFramesContext

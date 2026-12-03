@@ -123,6 +123,19 @@ A tile width that the frame or the encoder cannot use is changed to the nearest 
 
 Outputs with tiles below 256×128 or more than 20×20 tiles are outside the APV standard. `auto` stays within 20×20 tiles, but for outputs up to 2560 pixels wide it picks tiles narrower than 256. They play with the patched FFmpeg, but other APV decoders, including unpatched FFmpeg, reject them. For files that must play elsewhere, use software APV with an unpatched FFmpeg, or a tile width of 256 or more and check in the log that there are at most 20×20 tiles.
 
+### APV max data rate
+
+APV encodes every frame at a fixed QP, so busy scenes, such as film grain, give much larger frames than calm ones. Both reading and decoding a frame take longer the larger it is, so a long busy scene can need more than the playback machine's storage or decoder can sustain. **Max data rate** under **Encoding** (software APV only) caps it:
+
+- Every frame is encoded at the QP that is set. A frame larger than the cap allows at the output frame rate is encoded again at QP +3, then +6, +9 and so on, up to 63, until it fits.
+- Frames under the cap are not changed, so only the busy scenes lose quality, and only they take extra encoding time.
+- The cap is in MB/s, with MB = 1,000,000 bytes. Next to it, C-Slice shows the frame size it allows, for example *7.51 MB per frame at 59.94 fps* for 450 MB/s.
+- `0` is no cap, the default. Set it per output with `maxBitrateMBps` in an encoding config, or as the APV startup setting on the **Codecs** page.
+
+The log of each output says how many frames were over the cap, the largest frame at the set QP and the highest QP that was used. A frame that is still over the cap at QP 63 is written at QP 63 and counted.
+
+FFmpeg's APV bitrate setting (`-b:v`) is not used for this: it gives every frame the same budget and can make busy frames even larger. APV Vulkan has no cap.
+
 ## Presets and tune
 
 Software H.264/H.265 exposes FFmpeg/libx preset and tune values. NVENC exposes NVIDIA preset levels and tune modes. Slower presets usually improve compression efficiency but increase encoding time.
@@ -203,6 +216,7 @@ Every field except `name` is optional. If the encoding uses the codec selected i
 | `tune` | libx264/libx265 tune, or NVENC tune for NVENC codecs. |
 | `profile` | ProRes profile, APV chroma format, or HAP format (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and the codec default is used. |
 | `tileWidth` | APV tile width in pixels, such as `"128"`, or `"auto"`; the tile height is chosen for the output resolution (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and `auto` is used. |
+| `maxBitrateMBps` | Software APV: the data rate cap in MB/s, `0` for none (see [APV max data rate](#apv-max-data-rate)). |
 | `bitDepth` | `8` or `10` for H.264/H.265 and FFV1; `10` or `12` for APV. Other values use the nearest supported depth. |
 | `nvencHardwareFrames` | Use the CUDA hardware-frame input path for NVENC. |
 | `useOnlyIframes`, `gopSizeSeconds` | Keyframe control, as in the UI. Ignored by intra-only codecs (ProRes, APV, HAP, FFV1). |

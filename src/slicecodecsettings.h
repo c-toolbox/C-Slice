@@ -28,6 +28,7 @@ struct CodecSettings {
     QString parameterFile;  // FFmpeg parameter JSON, empty for none
     QString notes;          // free text kept in the JSON file, not used by C-Slice
     int quality = -1;       // CRF, CQ, QScale or QP (see qualityRangeForCodec); -1 for none
+    int maxBitrateMBps = 0; // APV frame size cap in MB/s (see hasMaxBitrateForCodec); 0 for none
     int bitDepth = 0;       // 0 when the codec's bit depth is fixed
     bool nvencHardwareFrames = false;
     bool useOnlyIframes = false;
@@ -53,7 +54,8 @@ QStringList knownCodecs();
 //   "codecs": {
 //     "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
 //               "gopSizeSeconds": 1.0, "useOnlyIframes": false, "parameterFile": "" },
-//     "APV":  { "preset": "fast", "profile": "422", "bitDepth": 10, "tileWidth": "auto", "quality": 32 },
+//     "APV":  { "preset": "fast", "profile": "422", "bitDepth": 10, "tileWidth": "auto", "quality": 32,
+//               "maxBitrateMBps": 0 },
 //     ...
 //   }
 // }

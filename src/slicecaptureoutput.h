@@ -39,6 +39,7 @@ public:
         int encodingBitDepth = 8;
         std::string codecProfile;
         std::string tileWidth;
+        int maxBitrateMBps = 0;
         std::filesystem::path parameterFile;
         unsigned int maxEncoderThreads = 16;
         bool useOnlyIframes = false;

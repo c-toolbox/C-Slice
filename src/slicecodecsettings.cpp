@@ -199,6 +199,9 @@ CodecSettings CodecSettingsStore::fromJson(const QString &codec, const QJsonObje
     if (codecSettingsHasQuality(codec) && object.value(QStringLiteral("quality")).isDouble()) {
         settings.quality = qualityRangeForCodec(codec).clamp(object.value(QStringLiteral("quality")).toInt());
     }
+    if (hasMaxBitrateForCodec(codec) && object.value(QStringLiteral("maxBitrateMBps")).isDouble()) {
+        settings.maxBitrateMBps = resolvedMaxBitrate(codec, object.value(QStringLiteral("maxBitrateMBps")).toInt());
+    }
     if (!bitDepthsForCodec(codec).isEmpty() && object.value(QStringLiteral("bitDepth")).isDouble()) {
         settings.bitDepth = resolvedBitDepth(codec, object.value(QStringLiteral("bitDepth")).toInt());
     }
@@ -223,6 +226,9 @@ QJsonObject CodecSettingsStore::toJson(const QString &codec, const CodecSettings
     if (codecSettingsHasTune(codec)) object.insert(QStringLiteral("tune"), settings.tune);
     if (codecSettingsHasQuality(codec) && settings.quality >= 0) {
         object.insert(QStringLiteral("quality"), qualityRangeForCodec(codec).clamp(settings.quality));
+    }
+    if (hasMaxBitrateForCodec(codec)) {
+        object.insert(QStringLiteral("maxBitrateMBps"), resolvedMaxBitrate(codec, settings.maxBitrateMBps));
     }
     if (!codecProfilesForCodec(codec).isEmpty()) {
         object.insert(QStringLiteral("profile"), resolvedCodecProfile(codec, settings.profile));
