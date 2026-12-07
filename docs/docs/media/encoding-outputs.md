@@ -53,14 +53,14 @@ The built-in startup settings are:
 | VP8 / VP9 | QScale 10 / 24, GOP 1.0 s |
 | HAP | format `hap`, parameter file `parameters/hap.json` (12 chunks for multithreaded decoding) |
 | ProRes | profile `standard` (422), QScale 0 |
-| APV, APV Vulkan | chroma `422`, 10-bit, tile width `auto`, QP 32, preset `fast` (software APV) |
+| APV, APV Vulkan | chroma `422`, 10-bit, tile width `128`, QP 32, preset `fast` and max data rate 400 MB/s (software APV) |
 | FFV1 | 10-bit |
 | JPEG | QScale 2 |
 
 The ProRes and APV settings target real-time 8K 60 fps playback at a small file size without visible quality loss:
 
 - **ProRes 422 (standard)** is visually lossless for delivery at about two thirds of the HQ data rate (about 3.3 Gbit/s instead of 5 Gbit/s at 8K60). QScale `0` lets the encoder size every frame from the profile, which gives a steady data rate. The 4444 profiles add data and decoding work.
-- **APV 422-10** is the lightest APV profile to decode. 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. `auto` tiles give the largest output as many tiles as the APV standard allows (at most 20×20 per frame), so the Vulkan GPU decoder can decode them in parallel. QP 32, the OpenAPV default, gives small files with very little visible loss. For critical content such as dark gradients, lower it (for example to 28), at the cost of larger files and more decoding work. The software APV preset only changes the encoding effort, not the decoding cost: `fast` keeps encoding quick, and the slower presets give files that are at most a few percent smaller.
+- **APV 422-10** is the lightest APV profile to decode. 12-bit and 4:4:4 add data and decoder work without a visible gain for display output. Tiles 128 pixels wide give many tiles, so the Vulkan GPU decoder can decode them in parallel. Tiles narrower than 256 need the patched FFmpeg and are outside the APV standard; choose `auto` to stay within it (see [Codec-specific settings](#codec-specific-settings)). The 400 MB/s max data rate of software APV keeps busy scenes within the disk bandwidth of the playback machines (see [APV max data rate](#apv-max-data-rate)). QP 32, the OpenAPV default, gives small files with very little visible loss. For critical content such as dark gradients, lower it (for example to 28), at the cost of larger files and more decoding work. The software APV preset only changes the encoding effort, not the decoding cost: `fast` keeps encoding quick, and the slower presets give files that are at most a few percent smaller.
 
 HAP and FFV1 have no quality setting. FFV1 is lossless, and HAP quality is set by its format.
 
@@ -103,7 +103,7 @@ Examples with APV Vulkan and the patched FFmpeg:
 | 4096×4320 | 128×144 (32×30 tiles) | 256×240 (16×18 tiles) |
 | 7680×4320 | 128×144 (60×30 tiles) | 256×240 (30×18 tiles) |
 
-`auto` is the default. It picks one of the listed widths from the largest selected output that encodes with the codec: the smallest width that keeps that output within the 20×20 tiles per frame of the APV standard. That gives as many tiles as the standard allows, for parallel decoding with FFmpeg's Vulkan (GPU) APV decoder, without the larger files and the patched-FFmpeg requirement of more tiles. All outputs of the codec use that width; each output gets its own tile height. When no width keeps the output within 20×20 tiles, `auto` uses the widest one.
+The default is `128`. `auto` picks one of the listed widths from the largest selected output that encodes with the codec: the smallest width that keeps that output within the 20×20 tiles per frame of the APV standard. That gives as many tiles as the standard allows, for parallel decoding with FFmpeg's Vulkan (GPU) APV decoder, without the larger files and the patched-FFmpeg requirement of more tiles. All outputs of the codec use that width; each output gets its own tile height. When no width keeps the output within 20×20 tiles, `auto` uses the widest one.
 
 | Largest output | `auto`, APV | `auto`, APV Vulkan |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ APV encodes every frame at a fixed QP, so busy scenes, such as film grain, give 
 - Every frame is encoded at the QP that is set. A frame larger than the cap allows at the output frame rate is encoded again at QP +3, then +6, +9 and so on, up to 63, until it fits.
 - Frames under the cap are not changed, so only the busy scenes lose quality, and only they take extra encoding time.
 - The cap is in MB/s, with MB = 1,000,000 bytes. Next to it, C-Slice shows the frame size it allows, for example *7.51 MB per frame at 59.94 fps* for 450 MB/s.
-- `0` is no cap, the default. Set it per output with `maxBitrateMBps` in an encoding config, or as the APV startup setting on the **Codecs** page.
+- The default is 400 MB/s; `0` is no cap. Set it per output with `maxBitrateMBps` in an encoding config, or as the APV startup setting on the **Codecs** page.
 
 The log of each output says how many frames were over the cap, the largest frame at the set QP and the highest QP that was used. A frame that is still over the cap at QP 63 is written at QP 63 and counted.
 

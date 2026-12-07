@@ -151,17 +151,21 @@ CodecSettings CodecSettingsStore::builtInDefaults(const QString &codec)
         if (normalized == QStringLiteral("apv")) {
             // The preset only changes encoding effort; the decoding cost is the same.
             settings.preset = QStringLiteral("fast");
+            // Keeps busy scenes within the disk bandwidth of the playback machines.
+            settings.maxBitrateMBps = 400;
         }
         settings.profile = QStringLiteral("422");
         settings.bitDepth = 10;
-        settings.tileWidth = QStringLiteral("auto");
+        settings.tileWidth = QStringLiteral("128");
         settings.quality = 32;
         settings.notes = QStringLiteral(
             "Real-time 8K 60 fps GPU decoding (FFmpeg Vulkan APV decoder) at a small file size without visible loss. "
             "422-10 is the lightest APV profile to decode; 12-bit and 4:4:4 add data and decoder work without a visible "
-            "gain for display output. auto tiles give the largest output as many tiles as the APV standard allows "
-            "(at most 20x20 per frame), for parallel decoding by the Vulkan decoder. The fast preset keeps "
-            "software encoding quick; slower presets give slightly smaller files and decode the same. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it "
+            "gain for display output. 128-pixel wide tiles give many tiles for parallel decoding by the Vulkan decoder; "
+            "tiles narrower than 256 need the patched FFmpeg and are outside the APV standard (choose auto to stay within it). "
+            "The fast preset keeps software encoding quick; slower presets give slightly smaller files and decode the same. "
+            "The 400 MB/s max data rate (software APV) encodes frames over it again at a higher QP, to stay within the disk "
+            "bandwidth. QP 32 (the OpenAPV default) gives small files with very little visible loss; lower it "
             "(e.g. 28) for critical content such as dark gradients, at the cost of larger files and more decoding work.");
     }
     else if (normalized == QStringLiteral("jpeg")) {

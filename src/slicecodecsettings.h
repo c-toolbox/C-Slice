@@ -54,8 +54,8 @@ QStringList knownCodecs();
 //   "codecs": {
 //     "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
 //               "gopSizeSeconds": 1.0, "useOnlyIframes": false, "parameterFile": "" },
-//     "APV":  { "preset": "fast", "profile": "422", "bitDepth": 10, "tileWidth": "auto", "quality": 32,
-//               "maxBitrateMBps": 0 },
+//     "APV":  { "preset": "fast", "profile": "422", "bitDepth": 10, "tileWidth": "128", "quality": 32,
+//               "maxBitrateMBps": 400 },
 //     ...
 //   }
 // }

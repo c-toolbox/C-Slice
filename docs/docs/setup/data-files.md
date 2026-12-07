@@ -50,7 +50,7 @@ bin/
   "codecs": {
     "H265": { "preset": "ultrafast", "tune": "fastdecode", "quality": 28, "bitDepth": 10,
               "gopSizeSeconds": 1, "useOnlyIframes": false, "parameterFile": "" },
-    "APV":  { "preset": "fast", "quality": 32, "maxBitrateMBps": 0, "profile": "422", "tileWidth": "auto",
+    "APV":  { "preset": "fast", "quality": 32, "maxBitrateMBps": 400, "profile": "422", "tileWidth": "128",
               "bitDepth": 10, "parameterFile": "" }
   }
 }
