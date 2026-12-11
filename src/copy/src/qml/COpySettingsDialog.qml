@@ -62,6 +62,7 @@ Dialog {
         skipLocalCheck.checked = root.controller.skipLocalNode
         autoStartCheck.checked = root.controller.autoStart
         skipHiddenCheck.checked = root.controller.skipHiddenFiles
+        skipSourceControlCheck.checked = root.controller.skipSourceControl
         parallelSpin.value = root.controller.maxParallel
         presetFolderField.text = root.controller.presetFolder
         nodeFolderField.text = root.controller.nodeFolder
@@ -82,6 +83,7 @@ Dialog {
         root.controller.skipLocalNode = skipLocalCheck.checked
         root.controller.autoStart = autoStartCheck.checked
         root.controller.skipHiddenFiles = skipHiddenCheck.checked
+        root.controller.skipSourceControl = skipSourceControlCheck.checked
         root.controller.maxParallel = parallelSpin.value
         root.controller.presetFolder = presetFolderField.text
         root.controller.nodeFolder = nodeFolderField.text
@@ -175,6 +177,15 @@ Dialog {
                     id: skipHiddenCheck
                     text: qsTr("Skip hidden and system files")
                     ToolTip.text: qsTr("Robocopy /XA:SH: files such as Thumbs.db and desktop.ini are not copied, and mirrored folders on the nodes lose the ones they have. Files inside hidden folders are still copied.")
+                    ToolTip.visible: hovered
+                }
+
+                CheckBox {
+                    id: skipSourceControlCheck
+                    text: qsTr("Skip version control and IDE folders")
+                    ToolTip.text: qsTr("When copying folders, robocopy /XD %1 and /XF %2 leave them out at any depth. Mirrored folders on the nodes keep the ones they have. Opened single files are always copied.")
+                        .arg(root.controller.sourceControlFolders.join(" "))
+                        .arg(root.controller.sourceControlFiles.join(" "))
                     ToolTip.visible: hovered
                 }
 

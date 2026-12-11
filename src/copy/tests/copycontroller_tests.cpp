@@ -457,6 +457,40 @@ private Q_SLOTS:
         QCOMPARE(inventory(path("copy")).size(), expected);
     }
 
+    void sourceControlFolders_data()
+    {
+        QTest::addColumn<bool>("skipSourceControl");
+        QTest::addColumn<int>("expected");
+        QTest::newRow("include-all") << false << 7;
+        QTest::newRow("skip-source-control") << true << 2;
+    }
+
+    void sourceControlFolders()
+    {
+        QFETCH(bool, skipSourceControl);
+        QFETCH(int, expected);
+        writeFile(path("source/frame.png"), "frame");
+        writeFile(path("source/sub/frame.png"), "nested frame");
+        writeFile(path("source/.git/HEAD"), "ref");
+        writeFile(path("source/sub/cvs/Root"), "names match case-insensitively");
+        writeFile(path("source/sub/.vs/settings.json"), "ide");
+        writeFile(path("source/.gitignore"), "*.tmp");
+        writeFile(path("source/sub/.git"), "gitdir: elsewhere");
+        // Mirroring must not purge excluded folders that are already on the destination.
+        writeFile(path("copy/.svn/entries"), "kept");
+        COpyController controller;
+        controller.setSkipSourceControl(skipSourceControl);
+        QVERIFY(controller.loadManifest(manifest()));
+        controller.addDestination("*", path("copy"));
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), expected);
+        QMap<QString, QByteArray> copied = inventory(path("copy"));
+        QCOMPARE(copied.take(".svn/entries") == "kept", skipSourceControl);
+        QCOMPARE(copied.size(), expected);
+    }
+
     void singleFileKeepsUnrelatedDestinationFiles()
     {
         writeFile(path("source/movie.mp4"), "movie");

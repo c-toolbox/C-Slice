@@ -45,6 +45,10 @@
       <label>Do not copy hidden and system files (robocopy /XA:SH); mirrored destinations lose theirs.</label>
       <default>false</default>
     </entry>
+    <entry name="SkipSourceControl" type="Bool">
+      <label>Do not copy version control and IDE folders (.git, .svn, .hg, .vs, .vscode, ...) and files (.gitignore, ...) from folders; mirrored destinations keep theirs.</label>
+      <default>false</default>
+    </entry>
     <entry name="DefaultAccount" type="String">
       <label>Stored account used when neither the output, the cluster's default rule nor this computer's account for the cluster names one; empty copies as the current Windows user.</label>
       <default></default>

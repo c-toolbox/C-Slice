@@ -513,11 +513,24 @@ QUrl dialogFolderUrl(const QString &lastFolder, const QUrl &fallback = QUrl())
     return lastFolder.isEmpty() ? fallback : QUrl::fromLocalFile(QDir::fromNativeSeparators(lastFolder));
 }
 
+// Robocopy-style name patterns (case-insensitive, * and ?) as one regular expression.
+QRegularExpression namePatterns(const QStringList &patterns)
+{
+    QStringList expressions;
+    for (const QString &pattern : patterns) {
+        expressions << QRegularExpression::wildcardToRegularExpression(pattern, QRegularExpression::UnanchoredWildcardConversion);
+    }
+    return QRegularExpression(QStringLiteral("^(?:%1)$").arg(expressions.join(QLatin1Char('|'))), QRegularExpression::CaseInsensitiveOption);
+}
+
 } // namespace
 
-QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool indexFiles)
+QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool skipSourceControl, bool indexFiles)
 {
     auto scan = QSharedPointer<SourceScan>::create();
+    // Robocopy's /XD and /XF match names at any depth, but never the source folder itself.
+    static const QRegularExpression excludedFolders = namePatterns(sourceControlFolders());
+    static const QRegularExpression excludedFiles = namePatterns(sourceControlFiles());
     // Same order as robocopy, so a listed file marks every file before it as passed.
     QStringList folders { source };
     while (!folders.isEmpty()) {
@@ -525,7 +538,7 @@ QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(cons
         QDirIterator files(folder, { pattern }, QDir::Files | QDir::Hidden | QDir::System | QDir::NoSymLinks);
         while (files.hasNext()) {
             const QFileInfo info = files.nextFileInfo();
-            bool excluded = info.isJunction();
+            bool excluded = info.isJunction() || (skipSourceControl && excludedFiles.match(info.fileName()).hasMatch());
             if (skipHidden) {
 #ifdef Q_OS_WIN
                 // QDir::System means special entries, not FILE_ATTRIBUTE_SYSTEM.
@@ -552,7 +565,7 @@ QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(cons
             QDirIterator dirs(folder, QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot | QDir::NoSymLinks);
             while (dirs.hasNext()) {
                 const QFileInfo info = dirs.nextFileInfo();
-                if (!info.isJunction()) {
+                if (!info.isJunction() && !(skipSourceControl && excludedFolders.match(info.fileName()).hasMatch())) {
                     subfolders << info.filePath();
                 }
             }
@@ -922,6 +935,35 @@ void COpyController::setSkipHiddenFiles(bool skip)
     COpySettings::setSkipHiddenFiles(skip);
     COpySettings::self()->save();
     Q_EMIT skipHiddenFilesChanged();
+}
+
+bool COpyController::skipSourceControl() const
+{
+    return COpySettings::skipSourceControl();
+}
+
+void COpyController::setSkipSourceControl(bool skip)
+{
+    if (skip == skipSourceControl()) {
+        return;
+    }
+    COpySettings::setSkipSourceControl(skip);
+    COpySettings::self()->save();
+    Q_EMIT skipSourceControlChanged();
+}
+
+QStringList COpyController::sourceControlFolders()
+{
+    return {
+        QStringLiteral(".git"), QStringLiteral(".svn"), QStringLiteral(".hg"), QStringLiteral(".bzr"), QStringLiteral(".jj"),
+        QStringLiteral("_darcs"), QStringLiteral("CVS"), QStringLiteral(".vs"), QStringLiteral(".vscode"), QStringLiteral(".idea"),
+    };
+}
+
+QStringList COpyController::sourceControlFiles()
+{
+    // .git* also covers the .git file of submodules and worktrees.
+    return { QStringLiteral(".git*"), QStringLiteral(".hg*"), QStringLiteral(".cvsignore") };
 }
 
 QString COpyController::hostName() const
@@ -2135,6 +2177,7 @@ void COpyController::startCopy()
         task.accountName = copy.accountName;
         task.mirror = copy.mirror;
         task.skipHidden = skipHiddenFiles();
+        task.skipSourceControl = copy.mirror && skipSourceControl();
         task.profileName = copy.profileName;
         task.profileArguments = findRobocopyProfile(copy.profileName)->arguments;
         task.multithreaded = usesMultithreading(profileArguments(task.profileArguments));
@@ -3355,13 +3398,14 @@ void COpyController::startTask(CopyTask &task)
     task.scan.reset();
     for (const CopyTask &other : std::as_const(m_tasks)) {
         if (other.process && other.scan && other.source == task.source && other.filePattern == task.filePattern
-            && other.mirror == task.mirror && other.skipHidden == task.skipHidden && other.multithreaded == task.multithreaded) {
+            && other.mirror == task.mirror && other.skipHidden == task.skipHidden
+            && other.skipSourceControl == task.skipSourceControl && other.multithreaded == task.multithreaded) {
             task.scan = other.scan;
             break;
         }
     }
     if (!task.scan) {
-        task.scan = scanSource(task.source, task.filePattern, task.mirror, task.skipHidden, !task.multithreaded);
+        task.scan = scanSource(task.source, task.filePattern, task.mirror, task.skipHidden, task.skipSourceControl, !task.multithreaded);
     }
     task.totalFiles = task.scan->fileCount;
     task.totalBytes = task.scan->totalBytes;
@@ -3395,6 +3439,10 @@ void COpyController::startTask(CopyTask &task)
     }
     if (task.skipHidden) {
         arguments << QStringLiteral("/XA:SH");
+    }
+    if (task.skipSourceControl) {
+        // Excluded names are also left alone in mirrored destinations, not purged.
+        arguments << QStringLiteral("/XD") << sourceControlFolders() << QStringLiteral("/XF") << sourceControlFiles();
     }
     arguments << profileArguments(task.profileArguments);
     // Never expand linked trees outside the source. Full paths distinguish equal file

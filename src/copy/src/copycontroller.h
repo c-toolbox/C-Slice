@@ -69,6 +69,9 @@ class COpyController : public QObject {
     Q_PROPERTY(QString localNodeSetting READ localNodeSetting WRITE setLocalNodeSetting NOTIFY localNodeChanged)
     Q_PROPERTY(bool skipLocalNode READ skipLocalNode WRITE setSkipLocalNode NOTIFY localNodeChanged)
     Q_PROPERTY(bool skipHiddenFiles READ skipHiddenFiles WRITE setSkipHiddenFiles NOTIFY skipHiddenFilesChanged)
+    Q_PROPERTY(bool skipSourceControl READ skipSourceControl WRITE setSkipSourceControl NOTIFY skipSourceControlChanged)
+    Q_PROPERTY(QStringList sourceControlFolders READ sourceControlFolders CONSTANT)
+    Q_PROPERTY(QStringList sourceControlFiles READ sourceControlFiles CONSTANT)
     Q_PROPERTY(QString hostName READ hostName CONSTANT)
     Q_PROPERTY(QString startupCluster READ startupCluster WRITE setStartupCluster NOTIFY startupOptionsChanged)
     Q_PROPERTY(QVariantList robocopyProfiles READ robocopyProfiles NOTIFY robocopyProfilesChanged)
@@ -166,6 +169,11 @@ public:
     void setSkipLocalNode(bool skip);
     bool skipHiddenFiles() const;
     void setSkipHiddenFiles(bool skip);
+    // Version control and IDE folders and files left out of folder copies (robocopy /XD, /XF).
+    bool skipSourceControl() const;
+    void setSkipSourceControl(bool skip);
+    static QStringList sourceControlFolders();
+    static QStringList sourceControlFiles();
     QString hostName() const;
 
     // Empty: keep the last used cluster on startup.
@@ -328,6 +336,7 @@ Q_SIGNALS:
     void robocopyProfilesChanged();
     void localNodeChanged();
     void skipHiddenFilesChanged();
+    void skipSourceControlChanged();
     void startupOptionsChanged();
     void sourceModeChanged();
     void plannedCopiesChanged();
@@ -466,6 +475,8 @@ private:
         // False for a single file: robocopy still skips it when unchanged, but nothing is purged.
         bool mirror = true;
         bool skipHidden = false;
+        // Only for folders (mirror); an opened single file is always copied.
+        bool skipSourceControl = false;
         QString profileName;
         QString profileArguments;
         TaskStatus status = TaskStatus::Pending;
@@ -506,7 +517,7 @@ private:
 
     static QList<Preset> presetsFromJson(const QJsonObject &root);
     // indexFiles: also keep every file's path and position, for the time-left estimate.
-    static QSharedPointer<const SourceScan> scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool indexFiles);
+    static QSharedPointer<const SourceScan> scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool skipSourceControl, bool indexFiles);
     static QList<RobocopyProfile> builtInRobocopyProfiles();
 
     void loadSettings();
