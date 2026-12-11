@@ -126,7 +126,7 @@ ecm_find_qmlmodule(org.kde.kirigami REQUIRED)
 
 source_group(Qml FILES ${CSLICE_QML_FILES})
 
-kconfig_add_kcfg_files(${TARGET_NAME} GENERATE_MOC settings/SliceSettings.kcfgc)
+kconfig_add_kcfg_files(${TARGET_NAME} GENERATE_MOC settings/slicesettings.kcfgc)
 
 target_include_directories(${TARGET_NAME} PRIVATE ${FFMPEG_INCLUDE_DIRS})
 

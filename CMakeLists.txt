@@ -114,6 +114,7 @@ include(ECMInstallIcons)
 include(ECMAddAppIcon)
 include(KDECMakeSettings)
 include(KDECompilerSettings NO_POLICY_SCOPE)
+kde_enable_exceptions()
 include(ECMFindQmlModule)
 include(ECMQmlModule)
 
