@@ -14,6 +14,7 @@
 #include <QJsonValue>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -1138,7 +1139,10 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         setCodecOption(codecOptions, "threads", toString(static_cast<int>(numberOfThreads)));
         setCodecOption(codecOptions, "speed", "2");
         setCodecOption(codecOptions, "frame-parallel", "1");
-        setCodecOption(codecOptions, "tile-columns", toString(static_cast<int>(numberOfThreads / 2)));
+        // libvpx "tile-columns" is log2 of the tile column count and only accepts 0..6.
+        // Aim for roughly one tile column per two threads.
+        const int log2TileColumns = std::clamp(static_cast<int>(std::bit_width(std::max(1u, numberOfThreads / 2))) - 1, 0, 6);
+        setCodecOption(codecOptions, "tile-columns", toString(log2TileColumns));
         setCodecOption(codecOptions, "auto-alt-ref", "1");
         setCodecOption(codecOptions, "lag-in-frames", "25");
         setCodecOption(codecOptions, "cpu-used", "0");
