@@ -1,3 +1,5 @@
+# Unicode installer, so install folders such as $DESKTOP may contain any character
+Unicode true
 !define APPNAME "C-Raftkit"
 !define COMPANYNAME "Visualization Center C"
 !define DESCRIPTION "Combined C-Slice & C-Stitch Package, (c-toolbox.github.io/C-Slice/)"

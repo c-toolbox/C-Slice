@@ -30,5 +30,7 @@ if(WIN32)
 endif()
 if(MSVC)
     target_compile_options(copycontroller_tests PRIVATE /utf-8)
+    # Same UTF-8 process code page as C-Opy itself.
+    target_sources(copycontroller_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/utf8.manifest)
 endif()
 add_test(NAME copycontroller COMMAND copycontroller_tests)

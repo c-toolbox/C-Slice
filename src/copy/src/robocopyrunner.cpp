@@ -13,6 +13,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <cwchar>
 
 #ifdef Q_OS_WIN
 #include <QWinEventNotifier>
@@ -55,6 +56,65 @@ QString robocopyExecutable()
     return QString::fromWCharArray(systemDirectory, static_cast<int>(length)) + QStringLiteral("\\robocopy.exe");
 }
 #endif
+
+#ifdef Q_OS_WIN
+// The OEM code page of the system. GetOEMCP() does not tell it: the UTF-8 manifest of C-Opy
+// makes that 65001 for C-Opy itself, while robocopy has no such manifest.
+UINT systemOemCodePage()
+{
+    static const UINT codePage = [] {
+        wchar_t value[16] = {};
+        DWORD size = sizeof(value);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage", L"OEMCP",
+                RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS) {
+            const UINT parsed = static_cast<UINT>(std::wcstoul(value, nullptr, 10));
+            if (parsed != 0 && IsValidCodePage(parsed)) {
+                return parsed;
+            }
+        }
+        DWORD localeCodePage = 0;
+        if (GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTCODEPAGE | LOCALE_RETURN_NUMBER,
+                reinterpret_cast<LPWSTR>(&localeCodePage), sizeof(localeCodePage) / sizeof(wchar_t)) && localeCodePage != 0) {
+            return static_cast<UINT>(localeCodePage);
+        }
+        return GetOEMCP();
+    }();
+    return codePage;
+}
+#endif
+
+// Robocopy writes redirected output in the system OEM code page (437 or 850 on Western
+// systems, where "å" is the byte 0x86): not in the ANSI code page, not in the console code
+// page, and /UNICODE does not change that.
+QString decodeRobocopyOutput(QByteArrayView bytes)
+{
+#ifdef Q_OS_WIN
+    if (bytes.isEmpty()) {
+        return QString();
+    }
+    const UINT codePage = systemOemCodePage();
+    const int size = static_cast<int>(bytes.size());
+    const int length = MultiByteToWideChar(codePage, 0, bytes.data(), size, nullptr, 0);
+    QString text(length, Qt::Uninitialized);
+    MultiByteToWideChar(codePage, 0, bytes.data(), size, reinterpret_cast<wchar_t *>(text.data()), length);
+    return text;
+#else
+    return QString::fromLocal8Bit(bytes);
+#endif
+}
+
+// Decodes the complete lines in pending and keeps the rest for the next read, so that a
+// double-byte character is never split; final decodes everything.
+QString takeOutputLines(QByteArray &pending, bool final)
+{
+    const qsizetype end = final ? pending.size() : qMax(pending.lastIndexOf('\n'), pending.lastIndexOf('\r')) + 1;
+    if (end <= 0) {
+        return QString();
+    }
+    const QString text = decodeRobocopyOutput(QByteArrayView(pending).first(end));
+    pending.remove(0, end);
+    return text;
+}
 
 } // namespace
 
@@ -103,7 +163,11 @@ void RobocopyRunner::start(const QStringList &arguments, const QString &accountN
     connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
         const QByteArray bytes = m_process->readAllStandardOutput();
         m_outputBytes += bytes.size();
-        Q_EMIT output(QString::fromLocal8Bit(bytes));
+        m_pendingOutput += bytes;
+        const QString text = takeOutputLines(m_pendingOutput, false);
+        if (!text.isEmpty()) {
+            Q_EMIT output(text);
+        }
     });
 #ifdef Q_OS_WIN
     connect(m_process, &QProcess::started, this, [this]() {
@@ -111,6 +175,10 @@ void RobocopyRunner::start(const QStringList &arguments, const QString &accountN
     });
 #endif
     connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
+        const QString rest = takeOutputLines(m_pendingOutput, true);
+        if (!rest.isEmpty()) {
+            Q_EMIT output(rest);
+        }
         finishOnce(exitCode, exitStatus == QProcess::CrashExit ? QStringLiteral("robocopy was terminated.") : QString());
     });
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -222,13 +290,20 @@ void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString 
     m_readerThread = QThread::create([this, readPipe]() {
         char buffer[4096];
         DWORD bytesRead = 0;
-        while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
-            const QString text = QString::fromLocal8Bit(buffer, static_cast<qsizetype>(bytesRead));
-            QMetaObject::invokeMethod(this, [this, text, bytesRead]() {
-                m_outputBytes += bytesRead;
-                Q_EMIT output(text);
+        QByteArray pending;
+        const auto forward = [this](const QString &text, DWORD bytes) {
+            QMetaObject::invokeMethod(this, [this, text, bytes]() {
+                m_outputBytes += bytes;
+                if (!text.isEmpty()) {
+                    Q_EMIT output(text);
+                }
             }, Qt::QueuedConnection);
+        };
+        while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
+            pending.append(buffer, static_cast<qsizetype>(bytesRead));
+            forward(takeOutputLines(pending, false), bytesRead);
         }
+        forward(takeOutputLines(pending, true), 0);
         CloseHandle(readPipe);
     });
     connect(m_readerThread, &QThread::finished, this, [this]() {

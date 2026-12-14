@@ -39,7 +39,7 @@ private:
     QLocalSocket *m_socket = nullptr;
     CJobServer *m_server = nullptr;
     QString m_instanceId;
-    QString m_buffer;
+    QByteArray m_buffer;  // Bytes of a message line not yet complete
 };
 
 #endif // CJOB_SOCKET_H

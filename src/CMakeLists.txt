@@ -18,6 +18,7 @@ set(CSLICE_SOURCE_FILES
     utils/domegrid.h
     utils/imagesequenceutils.cpp
     utils/imagesequenceutils.h
+    utils/pathstrings.h
     utils/planegrid.cpp
     utils/planegrid.h
     utils/spheregrid.cpp
@@ -190,6 +191,12 @@ endif()
 
 if(WIN32)
     set_target_properties(${TARGET_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
+
+if(MSVC)
+    # UTF-8 process code page: paths with å, ä, ö (and any other character) reach
+    # SGCT, FFmpeg, mpv and the C runtime intact. See cmake/utf8.manifest.
+    target_sources(${TARGET_NAME} PRIVATE ${PROJECT_SOURCE_DIR}/cmake/utf8.manifest)
 endif()
 
 option(SGCT_SPOUT_SUPPORT "SGCT Spout support" OFF)

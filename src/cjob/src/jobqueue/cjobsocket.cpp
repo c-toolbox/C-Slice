@@ -33,17 +33,17 @@ CJobSocket::~CJobSocket()
 void CJobSocket::onReadyRead()
 {
     while (m_socket && m_socket->bytesAvailable() > 0) {
-        QByteArray data = m_socket->readAll();
-        m_buffer += QString::fromUtf8(data);
+        // Split on bytes and decode whole lines only: a read can end inside a UTF-8 character (å, ä, ö).
+        m_buffer += m_socket->readAll();
 
         // Process complete messages
-        int newlinePos;
-        while ((newlinePos = m_buffer.indexOf(QStringLiteral("\n"))) >= 0) {
-            QString message = m_buffer.left(newlinePos);
-            m_buffer = m_buffer.mid(newlinePos + 1);
+        qsizetype newlinePos;
+        while ((newlinePos = m_buffer.indexOf('\n')) >= 0) {
+            const QByteArray message = m_buffer.left(newlinePos);
+            m_buffer.remove(0, newlinePos + 1);
 
             if (!message.trimmed().isEmpty()) {
-                processMessage(message);
+                processMessage(QString::fromUtf8(message));
             }
         }
     }

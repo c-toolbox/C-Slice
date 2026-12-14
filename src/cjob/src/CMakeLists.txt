@@ -98,6 +98,18 @@ if(WIN32)
     set_target_properties(C-Job PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
+# UTF-8 process code page, so names with å, ä and ö work everywhere (see cmake/utf8.manifest).
+set(_utf8_manifest_candidates
+    ${CMAKE_SOURCE_DIR}/cmake/utf8.manifest
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/utf8.manifest
+)
+foreach(_candidate IN LISTS _utf8_manifest_candidates)
+    if(MSVC AND EXISTS "${_candidate}")
+        target_sources(C-Job PRIVATE "${_candidate}")
+        break()
+    endif()
+endforeach()
+
 target_include_directories(C-Job PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(C-Job PRIVATE ${CJOB_LIBRARIES})
 target_compile_features(C-Job PRIVATE cxx_std_23)

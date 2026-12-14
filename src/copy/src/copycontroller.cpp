@@ -13,6 +13,7 @@
 #include <KConfigGroup>
 #include <KSharedConfig>
 
+#include <QCollator>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDate>
@@ -228,6 +229,18 @@ QString scanKey(const QString &path)
 #else
     return clean;
 #endif
+}
+
+// Order of names shown in lists: alphabetical in the user's language, so that Swedish
+// names end with "Å, Ä, Ö" instead of following character codes ("Ä, Å, Ö").
+bool displayNameLess(const QString &a, const QString &b)
+{
+    static const QCollator collator = [] {
+        QCollator result;
+        result.setCaseSensitivity(Qt::CaseInsensitive);
+        return result;
+    }();
+    return collator.compare(a, b) < 0;
 }
 
 // Average throughput window; long enough to even out file boundaries, short enough to
@@ -872,7 +885,7 @@ QStringList COpyController::presetClusterNodes(const NodeMap &nodes)
             names << name;
         }
     }
-    names.sort(Qt::CaseInsensitive);
+    std::sort(names.begin(), names.end(), displayNameLess);
     return names;
 }
 
@@ -2954,7 +2967,7 @@ void COpyController::loadLibraryPresets()
         }
     }
     std::stable_sort(m_presets.begin(), m_presets.end(), [](const Preset &a, const Preset &b) {
-        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+        return displayNameLess(a.name, b.name);
     });
 
     if (!m_currentPreset.isEmpty() && presetIndex(m_currentPreset) < 0) {
@@ -3044,7 +3057,7 @@ void COpyController::loadNodes()
         m_nodes << node;
     }
     std::sort(m_nodes.begin(), m_nodes.end(), [](const Node &a, const Node &b) {
-        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+        return displayNameLess(a.name, b.name);
     });
     updateLocalNode();
     Q_EMIT nodesChanged();

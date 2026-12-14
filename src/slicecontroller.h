@@ -969,7 +969,7 @@ private:
     // Queue state
     bool m_cjobEnabled = false;
     QLocalSocket *m_cjobSocket = nullptr;
-    QString m_cjobBuffer;
+    QByteArray m_cjobBuffer;  // Bytes of a C-Job message line not yet complete
     QString m_currentCJobJobId;  // Current job ID being processed from C-Job
     QVector<JobInfo> m_queue;  // Internal job queue
     QMap<QString, JobInfo> m_storedJobs;  // Full job parameters keyed by job ID

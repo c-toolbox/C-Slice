@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Runs the process with UTF-8 as its ANSI code page (Windows 10 1903 and later).
+  Narrow strings then hold UTF-8 everywhere: argv, fopen, std::ifstream and
+  std::filesystem::path(std::string) in C-Slice, SGCT, FFmpeg and mpv, so file names
+  and JSON paths with characters such as å, ä and ö open correctly. MSVC merges this
+  file with the other manifests of the executable.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </windowsSettings>
+  </application>
+</assembly>

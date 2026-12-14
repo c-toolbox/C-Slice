@@ -1,3 +1,5 @@
+# Unicode installer, so install folders such as $DESKTOP may contain any character
+Unicode true
 !define APPNAME "@TARGET_NAME@"
 !define COMPANYNAME "Visualization Center C"
 !define DESCRIPTION "Immersive Video Encoder, (c-toolbox.github.io/C-Slice/)"

@@ -7,6 +7,8 @@
 
 #include "slicewuffs.h"
 
+#include "utils/pathstrings.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -52,15 +54,25 @@ struct DecoderSlot {
     void* decoder = nullptr;
 };
 
+std::FILE* openForReading(const std::filesystem::path& path)
+{
+#ifdef _WIN32
+    // The wide-character name keeps characters such as å, ä and ö whatever the code page.
+    return _wfopen(path.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
 bool readFile(const std::filesystem::path& path, std::vector<unsigned char>& bytes, std::string* errorMessage)
 {
     // Use C stdio (fopen/fseek/fread) instead of std::ifstream: single-pass
     // read with less C++ iostream overhead and no double seeking. Faster for
     // the per-frame blocking reads done by the image decode workers.
-    std::FILE* file = std::fopen(path.string().c_str(), "rb");
+    std::FILE* file = openForReading(path);
     if (!file) {
         if (errorMessage) {
-            *errorMessage = "Could not open image file '" + path.string() + "'";
+            *errorMessage = "Could not open image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -68,7 +80,7 @@ bool readFile(const std::filesystem::path& path, std::vector<unsigned char>& byt
     if (std::fseek(file, 0, SEEK_END) != 0) {
         std::fclose(file);
         if (errorMessage) {
-            *errorMessage = "Could not seek image file '" + path.string() + "'";
+            *errorMessage = "Could not seek image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -76,14 +88,14 @@ bool readFile(const std::filesystem::path& path, std::vector<unsigned char>& byt
     if (size <= 0) {
         std::fclose(file);
         if (errorMessage) {
-            *errorMessage = "Image file is empty: '" + path.string() + "'";
+            *errorMessage = "Image file is empty: '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
     else if (size > static_cast<long>(std::numeric_limits<int>::max())) {
         std::fclose(file);
         if (errorMessage) {
-            *errorMessage = "Image file is too large for Wuffs STB-compatible loading: '" + path.string() + "'";
+            *errorMessage = "Image file is too large for Wuffs STB-compatible loading: '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -92,7 +104,7 @@ bool readFile(const std::filesystem::path& path, std::vector<unsigned char>& byt
     if (std::fseek(file, 0, SEEK_SET) != 0) {
         std::fclose(file);
         if (errorMessage) {
-            *errorMessage = "Could not seek image file '" + path.string() + "'";
+            *errorMessage = "Could not seek image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -100,7 +112,7 @@ bool readFile(const std::filesystem::path& path, std::vector<unsigned char>& byt
     std::fclose(file);
     if (readCount != static_cast<std::size_t>(size)) {
         if (errorMessage) {
-            *errorMessage = "Could not read image file '" + path.string() + "'";
+            *errorMessage = "Could not read image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -196,7 +208,7 @@ std::string statusMessage(const char* fallback, const wuffs_base__status& status
         message += ": ";
         message += status.repr;
     }
-    message += " '" + path.string() + "'";
+    message += " '" + CSlice::pathToUtf8(path) + "'";
     return message;
 }
 
@@ -289,7 +301,7 @@ bool readImageInfo(const std::filesystem::path& path, ImageInfo& info, DecodeCon
     DecoderKind kind = DecoderKind::Bmp;
     if (!decoderKind(sourceSlice, kind)) {
         if (errorMessage) {
-            *errorMessage = "Wuffs could not identify image file '" + path.string() + "'";
+            *errorMessage = "Wuffs could not identify image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -297,7 +309,7 @@ bool readImageInfo(const std::filesystem::path& path, ImageInfo& info, DecodeCon
     wuffs_base__image_decoder* decoder = context.m_impl->decoder(kind);
     if (!decoder) {
         if (errorMessage) {
-            *errorMessage = "Wuffs could not allocate image decoder '" + path.string() + "'";
+            *errorMessage = "Wuffs could not allocate image decoder '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -317,7 +329,7 @@ bool readImageInfo(const std::filesystem::path& path, ImageInfo& info, DecodeCon
     const uint32_t height = wuffs_base__pixel_config__height(&imageConfig.pixcfg);
     if (width == 0 || height == 0 || width > static_cast<uint32_t>(std::numeric_limits<int>::max()) || height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
         if (errorMessage) {
-            *errorMessage = "Wuffs image dimensions are invalid or too large '" + path.string() + "'";
+            *errorMessage = "Wuffs image dimensions are invalid or too large '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -353,7 +365,7 @@ bool decodeFile(const std::filesystem::path& path, Image& image, DecodeContext& 
     DecoderKind kind = DecoderKind::Bmp;
     if (!decoderKind(sourceSlice, kind)) {
         if (errorMessage) {
-            *errorMessage = "Wuffs could not identify image file '" + path.string() + "'";
+            *errorMessage = "Wuffs could not identify image file '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -361,7 +373,7 @@ bool decodeFile(const std::filesystem::path& path, Image& image, DecodeContext& 
     wuffs_base__image_decoder* decoder = context.m_impl->decoder(kind);
     if (!decoder) {
         if (errorMessage) {
-            *errorMessage = "Wuffs could not allocate image decoder '" + path.string() + "'";
+            *errorMessage = "Wuffs could not allocate image decoder '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -381,7 +393,7 @@ bool decodeFile(const std::filesystem::path& path, Image& image, DecodeContext& 
     const uint32_t height = wuffs_base__pixel_config__height(&imageConfig.pixcfg);
     if (width == 0 || height == 0 || width > static_cast<uint32_t>(std::numeric_limits<int>::max()) || height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
         if (errorMessage) {
-            *errorMessage = "Wuffs image dimensions are invalid or too large '" + path.string() + "'";
+            *errorMessage = "Wuffs image dimensions are invalid or too large '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }
@@ -394,7 +406,7 @@ bool decodeFile(const std::filesystem::path& path, Image& image, DecodeContext& 
     if (pixelBufferLength == 0 || pixelBufferLength > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max()) ||
         workBufferLength > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())) {
         if (errorMessage) {
-            *errorMessage = "Wuffs image buffer is too large '" + path.string() + "'";
+            *errorMessage = "Wuffs image buffer is too large '" + CSlice::pathToUtf8(path) + "'";
         }
         return false;
     }

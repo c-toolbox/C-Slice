@@ -7,6 +7,8 @@
 
 #include "copycredentials.h"
 
+#include <QCollator>
+
 #include <algorithm>
 
 #ifdef Q_OS_WIN
@@ -60,8 +62,11 @@ QList<Account> accounts()
         result << account;
     }
     CredFree(credentials);
-    std::sort(result.begin(), result.end(), [](const Account &a, const Account &b) {
-        return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+    // Alphabetical in the user's language (Swedish: ..., Z, Å, Ä, Ö).
+    QCollator collator;
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    std::sort(result.begin(), result.end(), [&collator](const Account &a, const Account &b) {
+        return collator.compare(a.name, b.name) < 0;
     });
 #endif
     return result;

@@ -48,6 +48,8 @@ private:
     bool m_killed = false;
     // Robocopy's own output also counts as written bytes.
     qint64 m_outputBytes = 0;
+    // Output bytes after the last complete line, decoded once the line is complete.
+    QByteArray m_pendingOutput;
 
 #ifdef Q_OS_WIN
     // Opened for the I/O counters of a robocopy started with QProcess.

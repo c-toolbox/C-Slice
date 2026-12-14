@@ -28,6 +28,7 @@
 #include <QSaveFile>
 #include <QSize>
 #include <QStandardPaths>
+#include <QStringDecoder>
 #include <QThread>
 #include <QTimer>
 #include <QUrl>
@@ -46,6 +47,7 @@ Q_LOGGING_CATEGORY(cjobClient, "CSlice.cjobclient")
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 
 namespace {
 
@@ -1395,13 +1397,18 @@ SliceController::SliceController(QObject *parent)
 
     createNodeProcess();
 
-    connect(&m_audioMuxProcess, &QProcess::readyReadStandardOutput, this, [this]() {
-        appendLog(QString::fromLocal8Bit(m_audioMuxProcess.readAllStandardOutput()).trimmed());
+    // ffmpeg prints UTF-8. The decoders keep a character split between two reads whole.
+    const auto audioMuxStdout = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
+    const auto audioMuxStderr = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
+    connect(&m_audioMuxProcess, &QProcess::readyReadStandardOutput, this, [this, audioMuxStdout]() {
+        appendLog(QString(audioMuxStdout->decode(m_audioMuxProcess.readAllStandardOutput())).trimmed());
     });
-    connect(&m_audioMuxProcess, &QProcess::readyReadStandardError, this, [this]() {
-        appendLog(QString::fromLocal8Bit(m_audioMuxProcess.readAllStandardError()).trimmed());
+    connect(&m_audioMuxProcess, &QProcess::readyReadStandardError, this, [this, audioMuxStderr]() {
+        appendLog(QString(audioMuxStderr->decode(m_audioMuxProcess.readAllStandardError())).trimmed());
     });
-    connect(&m_audioMuxProcess, &QProcess::started, this, [this]() {
+    connect(&m_audioMuxProcess, &QProcess::started, this, [this, audioMuxStdout, audioMuxStderr]() {
+        audioMuxStdout->resetState();
+        audioMuxStderr->resetState();
         appendLog(QStringLiteral("Started Audio Muxer process."));
         Q_EMIT audioMuxRunningChanged();
     });
@@ -1436,17 +1443,23 @@ SliceController::~SliceController()
 void SliceController::createNodeProcess()
 {
     m_process = new QProcess(this);
-    connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
-        const QString chunk = QString::fromLocal8Bit(m_process->readAllStandardOutput());
+    // The node prints UTF-8 (paths with å, ä, ö and FFmpeg messages). The decoders keep
+    // a character split between two reads whole.
+    const auto stdoutDecoder = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
+    const auto stderrDecoder = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
+    connect(m_process, &QProcess::readyReadStandardOutput, this, [this, stdoutDecoder]() {
+        const QString chunk = stdoutDecoder->decode(m_process->readAllStandardOutput());
         writeNodeLog(0, chunk);
         handleProcessStdout(chunk);
     });
-    connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
-        const QString chunk = QString::fromLocal8Bit(m_process->readAllStandardError());
+    connect(m_process, &QProcess::readyReadStandardError, this, [this, stderrDecoder]() {
+        const QString chunk = stderrDecoder->decode(m_process->readAllStandardError());
         writeNodeLog(1, chunk);
         handleProcessStderr(chunk);
     });
-    connect(m_process, &QProcess::started, this, [this]() {
+    connect(m_process, &QProcess::started, this, [this, stdoutDecoder, stderrDecoder]() {
+        stdoutDecoder->resetState();
+        stderrDecoder->resetState();
         appendLog(QStringLiteral("Started C-Slice node process."));
         updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"),
             m_verifyingSlice ? QStringLiteral("Verifying image headers.") : QStringLiteral("Processing media frames on the virtual dome."));
@@ -5413,16 +5426,16 @@ void SliceController::sendJsonToCJob(const QJsonObject &json)
 void SliceController::onCJobReadyRead()
 {
     while (m_cjobSocket && m_cjobSocket->bytesAvailable() > 0) {
-        QByteArray data = m_cjobSocket->readAll();
-        m_cjobBuffer += QString::fromUtf8(data);
+        // Split on bytes and decode whole lines only: a read can end inside a UTF-8 character (å, ä, ö).
+        m_cjobBuffer += m_cjobSocket->readAll();
 
-        int newlinePos;
-        while ((newlinePos = m_cjobBuffer.indexOf(QLatin1Char('\n'))) >= 0) {
-            QString message = m_cjobBuffer.left(newlinePos);
-            m_cjobBuffer = m_cjobBuffer.mid(newlinePos + 1);
+        qsizetype newlinePos;
+        while ((newlinePos = m_cjobBuffer.indexOf('\n')) >= 0) {
+            const QByteArray message = m_cjobBuffer.left(newlinePos);
+            m_cjobBuffer.remove(0, newlinePos + 1);
 
             if (!message.trimmed().isEmpty()) {
-                processCJobMessage(message);
+                processCJobMessage(QString::fromUtf8(message));
             }
         }
     }

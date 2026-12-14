@@ -108,6 +108,18 @@ if(WIN32)
     set_target_properties(C-Opy PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
+# UTF-8 process code page, so names with å, ä and ö work everywhere (see cmake/utf8.manifest).
+set(_utf8_manifest_candidates
+    ${CMAKE_SOURCE_DIR}/cmake/utf8.manifest
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/utf8.manifest
+)
+foreach(_candidate IN LISTS _utf8_manifest_candidates)
+    if(MSVC AND EXISTS "${_candidate}")
+        target_sources(C-Opy PRIVATE "${_candidate}")
+        break()
+    endif()
+endforeach()
+
 target_include_directories(C-Opy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(C-Opy PRIVATE ${COPY_LIBRARIES})
 target_compile_features(C-Opy PRIVATE cxx_std_23)

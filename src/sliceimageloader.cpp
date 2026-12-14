@@ -8,6 +8,7 @@
 #include "sliceimageloader.h"
 
 #include "utils/imagesequenceutils.h"
+#include "utils/pathstrings.h"
 
 #include <sgct/opengl.h>
 
@@ -75,24 +76,6 @@ struct VerificationFileSize {
     std::uintmax_t bytes = 0;
     bool known = false;
 };
-
-QString pathToQString(const std::filesystem::path &path)
-{
-#ifdef _WIN32
-    return QString::fromStdWString(path.wstring());
-#else
-    return QString::fromStdString(path.string());
-#endif
-}
-
-std::filesystem::path pathFromQString(const QString &path)
-{
-#ifdef _WIN32
-    return std::filesystem::path(path.toStdWString());
-#else
-    return std::filesystem::path(path.toStdString());
-#endif
-}
 
 struct GlPixelFormat {
     unsigned int internalFormat = GL_RGB8;
@@ -497,7 +480,7 @@ std::string SliceImageLoader::takeThroughputReport()
         stats.maxReadMs,
         images > 0 ? stats.decodeMs / images : 0.0,
         stats.maxDecodeMs,
-        stats.slowestReadPath.empty() ? std::string("-") : stats.slowestReadPath.filename().string());
+        stats.slowestReadPath.empty() ? std::string("-") : pathToUtf8(stats.slowestReadPath.filename()));
 }
 
 std::vector<std::string> SliceImageLoader::stallDiagnostics() const
@@ -548,7 +531,7 @@ std::vector<std::string> SliceImageLoader::stallDiagnostics() const
             frame
                 ? std::format("queued {} decoding {} decoded {} uploaded {} failed {} texture {} {}",
                       frame->queued, frame->decoding, frame->decoded, frame->uploaded, frame->failed, frame->textureId,
-                      frame->path.filename().string())
+                      pathToUtf8(frame->path.filename()))
                 : std::string("not tracked")));
     }
 
@@ -561,7 +544,7 @@ std::vector<std::string> SliceImageLoader::stallDiagnostics() const
                 bufferStateName(buffer.state),
                 buffer.sourceIndex,
                 buffer.frameIndex,
-                buffer.path.empty() ? std::string("-") : buffer.path.filename().string());
+                buffer.path.empty() ? std::string("-") : pathToUtf8(buffer.path.filename()));
         }
         lines.push_back(std::format("LoaderSlot {} {} for {:.1f}s decodes {} texture {}{}",
             i,
@@ -621,7 +604,7 @@ bool SliceImageLoader::configureSourceState(SourceState &source, const SourceOpt
     const int step = std::max(1, sourceOptions.step);
     const QString inputPath = pathToQString(sourceOptions.input);
     const ImageSequenceScanResult sequenceInfo = ImageSequenceUtils::parseImageSequencePattern(inputPath, false);
-    const QString stem = QString::fromStdString(sourceOptions.input.stem().string());
+    const QString stem = pathToQString(sourceOptions.input.stem());
     const int digitCount = sequenceInfo.ok
         ? sequenceInfo.digitCount
         : ImageSequenceUtils::trailingDigitCount(stem);
@@ -629,7 +612,7 @@ bool SliceImageLoader::configureSourceState(SourceState &source, const SourceOpt
 
     if (sequence && digitCount <= 0) {
         if (errorMessage) {
-            *errorMessage = std::format("Input '{}' does not end with numbered frame digits", sourceOptions.input.string());
+            *errorMessage = std::format("Input '{}' does not end with numbered frame digits", pathToUtf8(sourceOptions.input));
         }
         return false;
     }
@@ -654,7 +637,7 @@ bool SliceImageLoader::configureSourceState(SourceState &source, const SourceOpt
         : stem.left(stem.size() - digitCount);
     source.suffix = sequenceInfo.ok
         ? sequenceInfo.suffix
-        : QString::fromStdString(sourceOptions.input.extension().string()).remove(0, sourceOptions.input.extension().empty() ? 0 : 1);
+        : pathToQString(sourceOptions.input.extension()).remove(0, sourceOptions.input.extension().empty() ? 0 : 1);
 
     if (!sourceOptions.validateSequenceFrames) {
         return true;
@@ -669,7 +652,7 @@ bool SliceImageLoader::configureSourceState(SourceState &source, const SourceOpt
         const int frameIndex = frameIndexAt(source, static_cast<std::size_t>(sequenceIndex));
         if (!source.resolvedFramePaths.contains(frameIndex)) {
             if (errorMessage) {
-                *errorMessage = std::format("Missing input frame {} for '{}'", frameIndex, sourceOptions.input.string());
+                *errorMessage = std::format("Missing input frame {} for '{}'", frameIndex, pathToUtf8(sourceOptions.input));
             }
             return false;
         }
@@ -921,7 +904,7 @@ std::vector<std::string> SliceImageLoader::cancelHungReads(double timeoutSeconds
             i,
             buffer.frameIndex,
             std::chrono::duration<double>(now - slot.stateSince).count(),
-            buffer.path.string()));
+            pathToUtf8(buffer.path)));
     }
     return lines;
 }
@@ -1076,7 +1059,7 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
                     lastWaitLog = now;
                     log(std::format("ReadWait worker {} frame {} source not reachable for {:.0f}s, retrying until it is: {}",
                         workerIndex, buffer.frameIndex, std::chrono::duration<double>(now - unreachableSince).count(),
-                        error.empty() ? buffer.path.string() : error));
+                        error.empty() ? pathToUtf8(buffer.path) : error));
                 }
                 // 5, 10, 20, then every 30 seconds.
                 const auto delay = std::min<std::chrono::steady_clock::duration>(
@@ -1093,7 +1076,7 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             }
             log(std::format("ReadRetry worker {} frame {} attempt {}/{} after {}: {}",
                 workerIndex, buffer.frameIndex, attempt + 1, MaxReadAttempts,
-                timedOut ? "cancelled read" : "failed read", buffer.path.string()));
+                timedOut ? "cancelled read" : "failed read", pathToUtf8(buffer.path)));
             ++attempt;
             if (!waitBeforeRetry(std::chrono::seconds(1))) {
                 return;
@@ -1103,10 +1086,10 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             log(std::format("ReadRecovered worker {} frame {} source reachable again after {:.0f}s: {}",
                 workerIndex, buffer.frameIndex,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - unreachableSince).count(),
-                buffer.path.string()));
+                pathToUtf8(buffer.path)));
         }
         if (timedOut) {
-            error = std::format("Read timed out {} times (network share not responding?): '{}'", attempt, buffer.path.string());
+            error = std::format("Read timed out {} times (network share not responding?): '{}'", attempt, pathToUtf8(buffer.path));
         }
 
         const std::size_t sourceIndex = buffer.sourceIndex;
@@ -1132,11 +1115,11 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             stats.maxDecodeMs = std::max(stats.maxDecodeMs, timing.decodeMs);
             if (timing.readMs >= SlowOperationMs) {
                 m_logMessages.push_back(std::format("SlowRead worker {} frame {} {:.0f} ms {:.1f} MB {}",
-                    workerIndex, buffer.frameIndex, timing.readMs, timing.fileBytes / (1024.0 * 1024.0), buffer.path.string()));
+                    workerIndex, buffer.frameIndex, timing.readMs, timing.fileBytes / (1024.0 * 1024.0), pathToUtf8(buffer.path)));
             }
             if (timing.decodeMs >= SlowOperationMs) {
                 m_logMessages.push_back(std::format("SlowDecode worker {} frame {} {:.0f} ms {}",
-                    workerIndex, buffer.frameIndex, timing.decodeMs, buffer.path.string()));
+                    workerIndex, buffer.frameIndex, timing.decodeMs, pathToUtf8(buffer.path)));
             }
             if (!ok) {
                 m_logMessages.push_back(std::format("DecodeFailed worker {} frame {} after read {:.0f} ms: {}",

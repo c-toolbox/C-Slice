@@ -5,6 +5,7 @@
 
 #include "copycontroller.h"
 #include "copysettings.h"
+#include "robocopyrunner.h"
 
 #include <KSharedConfig>
 #include <QDir>
@@ -510,6 +511,45 @@ private Q_SLOTS:
         QCOMPARE(controller.failedTaskCount(), 0);
         QCOMPARE(inventory(path("copy")).size(), 2);
         QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), 1);
+    }
+
+    void robocopyOutputKeepsSwedishCharacters()
+    {
+        // Robocopy lists names in the OEM code page; they must come back as written.
+        const QString name = QStringLiteral("Mapp åäö ÅÄÖ/fil_åäö.dat");
+        writeFile(path("source/" + name), "data");
+        RobocopyRunner runner;
+        QString output;
+        bool finished = false;
+        connect(&runner, &RobocopyRunner::output, this, [&output](const QString &text) { output += text; });
+        connect(&runner, &RobocopyRunner::finished, this, [&finished](int, const QString &) { finished = true; });
+        runner.start({ QDir::toNativeSeparators(path("source")), QDir::toNativeSeparators(path("copy")),
+            "/E", "/L", "/FP", "/NJH", "/NJS" });
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
+        QVERIFY2(output.contains(QDir::toNativeSeparators(path("source/" + name))), qPrintable(output));
+    }
+
+    void swedishCharactersInPaths()
+    {
+        writeFile(path("källa åäö/Mapp ÅÄÖ/fil_åäö.dat"), "åäö");
+        writeFile(path("källa åäö/Övrigt.dat"), "övrigt");
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"remote"}})");
+        COpyController controller;
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.setSamePath(false);
+        QVERIFY(controller.addSource(path("källa åäö")));
+        controller.addDestination("*", path("mål åäö"));
+        QCOMPARE(readyCopies(controller), 1);
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        const auto original = inventory(path("källa åäö"));
+        QCOMPARE(original.size(), 2);
+        QCOMPARE(inventory(path("mål åäö")), original);
+        const QVariantMap task = controller.tasks().first().toMap();
+        QCOMPARE(task.value("totalFiles").toInt(), 2);
+        QCOMPARE(task.value("filesStarted").toInt(), 2);
+        QCOMPARE(task.value("progress").toDouble(), 1.0);
     }
 
     void manifestDestinationsComeBeforeTheDefaultRule()

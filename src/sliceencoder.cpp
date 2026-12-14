@@ -7,6 +7,8 @@
 
 #include "sliceencoder.h"
 
+#include "utils/pathstrings.h"
+
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -409,7 +411,8 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     m_height = height;
     m_frameCounter = 0;
 
-    const std::string filenameString = filename.string();
+    // FFmpeg expects UTF-8 file names on every platform.
+    const std::string filenameString = pathToUtf8(filename);
     std::error_code removeError;
     if (std::filesystem::exists(filename, removeError)) {
         std::filesystem::remove(filename, removeError);
@@ -1600,14 +1603,14 @@ void SliceEncoder::setupOptionsFromJson(AVDictionary **codecOptions)
 
     QFile file(QString::fromStdWString(m_parameterFile.wstring()));
     if (!file.open(QIODevice::ReadOnly)) {
-        std::fprintf(stderr, "Could not open parameter file '%s'\n", m_parameterFile.string().c_str());
+        std::fprintf(stderr, "Could not open parameter file '%s'\n", pathToUtf8(m_parameterFile).c_str());
         return;
     }
 
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        std::fprintf(stderr, "Could not parse parameter file '%s': %s\n", m_parameterFile.string().c_str(), parseError.errorString().toUtf8().constData());
+        std::fprintf(stderr, "Could not parse parameter file '%s': %s\n", pathToUtf8(m_parameterFile).c_str(), parseError.errorString().toUtf8().constData());
         return;
     }
 
@@ -1833,9 +1836,11 @@ bool isMovieCodec(AVCodecID codec)
 
 std::filesystem::path numberedOutputPath(const std::filesystem::path &output, int frameIndex)
 {
-    std::ostringstream name;
-    name << output.stem().string() << '_' << std::setw(6) << std::setfill('0') << frameIndex << output.extension().string();
-    return output.parent_path() / name.str();
+    // Built from path parts, so the name never passes through the narrow code page.
+    std::filesystem::path name = output.stem();
+    name += std::format("_{:06}", frameIndex);
+    name += output.extension();
+    return output.parent_path() / name;
 }
 
 } // namespace CSlice

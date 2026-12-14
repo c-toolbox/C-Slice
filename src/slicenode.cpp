@@ -15,6 +15,7 @@
 #include "slicerenderer.h"
 #include "slicewuffs.h"
 #include "utils/imagesequenceutils.h"
+#include "utils/pathstrings.h"
 
 #include <sgct/opengl.h>
 #include <sgct/sgct.h>
@@ -426,7 +427,7 @@ void reportCriticalError(const std::string &message, const std::filesystem::path
 {
     std::string fullMessage = message;
     if (!path.empty()) {
-        fullMessage += std::format(" ({})", path.string());
+        fullMessage += std::format(" ({})", CSlice::pathToUtf8(path));
     }
 
     std::cout << std::format("CriticalError {}", fullMessage);
@@ -1377,7 +1378,7 @@ bool verifySource(const CSlice::SliceSourceOptions &options)
         std::cout << std::format("VerificationWarning {} input: {} ({})\n",
             options.identifier,
             warning.message,
-            warning.path.string()) << std::flush;
+            CSlice::pathToUtf8(warning.path)) << std::flush;
     }
     if (!result.ok) {
         for (const CSlice::SliceImageLoader::VerificationError &error : result.errors) {
@@ -1572,7 +1573,7 @@ void postDraw()
                     output.pixels().data(),
                     windowEncoding.settings.parameterFile))
             {
-                std::cerr << std::format("Failed to write image output '{}'\n", frameOutput.string());
+                std::cerr << std::format("Failed to write image output '{}'\n", CSlice::pathToUtf8(frameOutput));
                 fatalEncodingError = true;
                 continue;
             }
@@ -1833,7 +1834,7 @@ void initializeEncoders()
             std::cerr << std::format(
                 "Failed to initialize encoder for window '{}' output '{}'\n",
                 identifier,
-                output.outputPath().string()
+                CSlice::pathToUtf8(output.outputPath())
             );
             output.setActive(false);
         }
