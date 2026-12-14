@@ -136,6 +136,9 @@ struct SliceJob {
     // Per-output encoding overrides keyed by output identifier (window name or index),
     // given on the command line as "-out-encoding <identifier> <encoding arguments...>".
     std::map<std::string, EncodingSettings> outputEncodings;
+    // Container metadata per output identifier, from "-out-metadata <identifier> <key> <value>".
+    // "{frames}" in a value is replaced with the number of frames the output will contain.
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> outputMetadata;
     ImageErrorBehavior imageErrorBehavior = ImageErrorBehavior::Abort;
     VideoDecodingMode videoDecodingMode = VideoDecodingMode::Software;
     bool verifyOnly = false;
@@ -908,6 +911,12 @@ SliceJob parseSliceArguments(const std::vector<std::string> &arguments)
             const std::string identifier = arguments[++i];
             const std::string output = arguments[++i];
             parsed.outputs.emplace_back(identifier, output);
+        }
+        else if (arg == "-out-metadata" && i + 3 < arguments.size()) {
+            const std::string identifier = arguments[++i];
+            const std::string key = arguments[++i];
+            const std::string value = arguments[++i];
+            parsed.outputMetadata[identifier].emplace_back(key, value);
         }
         else if (arg == "-upsidedown") {
             parsed.upsideDown = true;
@@ -1805,6 +1814,20 @@ void initializeEncoders()
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;
         options.maxEncoderThreads = static_cast<unsigned int>(job.maxEncoderThreads);
+        if (const auto metadata = job.outputMetadata.find(identifier); metadata != job.outputMetadata.end()) {
+            for (const auto &[key, value] : metadata->second) {
+                std::string resolved = value;
+                const std::string placeholder = "{frames}";
+                for (size_t at = resolved.find(placeholder); at != std::string::npos;
+                     at = resolved.find(placeholder, at))
+                {
+                    const std::string frames = std::to_string(totalFrames);
+                    resolved.replace(at, placeholder.size(), frames);
+                    at += frames.size();
+                }
+                options.containerMetadata.emplace_back(key, std::move(resolved));
+            }
+        }
 
         if (!output.initializeMovie(*windows[*outputIndex], options)) {
             std::cerr << std::format(

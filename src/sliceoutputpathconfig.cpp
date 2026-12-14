@@ -65,6 +65,21 @@ OutputPathConfig OutputPathConfig::load(const QString &filePath)
             config.m_errors << QStringLiteral("Output path config: suffix '%1' contains characters that are not allowed in file names and is ignored.").arg(entry.suffix);
             entry.suffix.clear();
         }
+        const QJsonValue metadata = object.value(QStringLiteral("metadata"));
+        if (metadata.isObject()) {
+            const QJsonObject tags = metadata.toObject();
+            for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
+                const QString key = it.key().trimmed();
+                if (key.isEmpty() || !it.value().isString()) {
+                    config.m_errors << QStringLiteral("Output path config: metadata tag '%1' must have a name and a text value; it is ignored.").arg(it.key());
+                    continue;
+                }
+                entry.metadata.append(qMakePair(key, it.value().toString()));
+            }
+        }
+        else if (!metadata.isUndefined() && !metadata.isNull()) {
+            config.m_errors << QStringLiteral("Output path config: 'metadata' must be an object of name/value pairs; it is ignored.");
+        }
         mapWindow(object.value(QStringLiteral("window")).toString().trimmed(), entry);
         for (const QJsonValue &window : object.value(QStringLiteral("windows")).toArray()) {
             mapWindow(window.toString().trimmed(), entry);

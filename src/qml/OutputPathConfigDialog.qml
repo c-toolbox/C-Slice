@@ -13,13 +13,14 @@ import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 
 // Editor for output path configs: the folder and file name suffix of each SGCT window.
-// Saving writes the JSON file and makes it the active output path config.
+// Saving writes the JSON file and makes it the active output path config. Container
+// metadata of an entry is not edited here, but is kept when the file is saved.
 Dialog {
     id: dialog
 
     property var controller
 
-    // { window: { "directory": string, "suffix": string } }
+    // { window: { "directory": string, "suffix": string, "metadata": object or undefined } }
     property var entries: ({})
     property string filePath: ""
     property bool dirty: false
@@ -66,7 +67,7 @@ Dialog {
     function copyEntries() {
         const result = {}
         for (const window in entries) {
-            result[window] = { "directory": entries[window].directory, "suffix": entries[window].suffix }
+            result[window] = { "directory": entries[window].directory, "suffix": entries[window].suffix, "metadata": entries[window].metadata }
         }
         return result
     }
@@ -89,12 +90,13 @@ Dialog {
             if (!output) {
                 continue
             }
-            const entry = { "directory": output.directory ? String(output.directory) : "", "suffix": output.suffix ? String(output.suffix) : "" }
+            const metadata = output.metadata && typeof output.metadata === "object" ? output.metadata : undefined
+            const entry = { "directory": output.directory ? String(output.directory) : "", "suffix": output.suffix ? String(output.suffix) : "", "metadata": metadata }
             if (output.window) {
                 map[output.window] = entry
             }
             for (const window of (output.windows || [])) {
-                map[window] = { "directory": entry.directory, "suffix": entry.suffix }
+                map[window] = { "directory": entry.directory, "suffix": entry.suffix, "metadata": metadata }
             }
         }
         entries = map
@@ -107,12 +109,13 @@ Dialog {
         const outputs = []
         for (const row of windowRows()) {
             const entry = entries[row.name]
-            if (!entry || (entry.directory.length === 0 && entry.suffix.length === 0)) {
+            if (!entry || (entry.directory.length === 0 && entry.suffix.length === 0 && !entry.metadata)) {
                 continue
             }
             const output = { "window": row.name }
             if (entry.directory.length > 0) output.directory = entry.directory
             if (entry.suffix.length > 0) output.suffix = entry.suffix
+            if (entry.metadata) output.metadata = entry.metadata
             outputs.push(output)
         }
         return { "version": 1, "outputs": outputs }
@@ -162,7 +165,7 @@ Dialog {
             map[window] = { "directory": "", "suffix": "" }
         }
         map[window][key] = value
-        if (map[window].directory.length === 0 && map[window].suffix.length === 0) {
+        if (map[window].directory.length === 0 && map[window].suffix.length === 0 && !map[window].metadata) {
             delete map[window]
         }
         entries = map

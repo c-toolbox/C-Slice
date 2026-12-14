@@ -391,6 +391,11 @@ void SliceEncoder::setParameterFile(std::filesystem::path filePath)
     m_parameterFile = std::move(filePath);
 }
 
+void SliceEncoder::setContainerMetadata(std::vector<std::pair<std::string, std::string>> metadata)
+{
+    m_containerMetadata = std::move(metadata);
+}
+
 void SliceEncoder::setInputPixelFormat(AVPixelFormat pixelFormat)
 {
     m_inputPixelFormat = pixelFormat;
@@ -580,6 +585,11 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
             std::fprintf(stderr, "Could not open '%s': %s\n", filenameString.c_str(), av_err2str(ret));
             return false;
         }
+    }
+
+    for (const auto &[key, value] : m_containerMetadata) {
+        std::fprintf(stderr, "Metadata %s=%s\n", key.c_str(), value.c_str());
+        av_dict_set(&m_formatContext->metadata, key.c_str(), value.c_str(), 0);
     }
 
     AVDictionary *opts = nullptr;

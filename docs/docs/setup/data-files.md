@@ -66,7 +66,7 @@ bin/
 
 ## Output path configs
 
-`data/output-paths/*.json` contains optional output path configs that set the folder and file name suffix of each SGCT window output. `example.json` shows the format. See [Output path configs](../workflow/basic-slice.md#output-path-configs).
+`data/output-paths/*.json` contains optional output path configs that set the folder, file name suffix and container metadata of each SGCT window output. `example.json` shows the format. See [Output path configs](../workflow/basic-slice.md#output-path-configs).
 
 ## Audio channel layouts
 

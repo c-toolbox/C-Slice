@@ -65,6 +65,8 @@ public:
     // rate are encoded again at a higher QP until they fit. MB is 1,000,000 bytes; 0 is no cap.
     void setMaxBitrateMBps(int megabytesPerSecond);
     void setParameterFile(std::filesystem::path filePath);
+    // Container (format-level) metadata tags, written into the file header.
+    void setContainerMetadata(std::vector<std::pair<std::string, std::string>> metadata);
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
     bool init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads);
@@ -122,6 +124,7 @@ private:
     AVCodecID m_desiredCodec = AV_CODEC_ID_NONE;
     std::string m_hardwareEncoderName;
     std::filesystem::path m_parameterFile;
+    std::vector<std::pair<std::string, std::string>> m_containerMetadata;
     std::string m_filter;
     std::string m_hardwareFilterDeviceId = "0";
     std::string m_preset = "fast";

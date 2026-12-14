@@ -43,6 +43,7 @@ An output path config is a JSON file, kept in `data/output-paths`:
 | `window` / `windows` | The SGCT window name, or a list of names that share the entry. |
 | `directory` | The exact folder the files are stored in. No folder named after the window is added, so include it yourself if you want one, for example `D:/Show/GUI`. A relative folder is relative to the output **Directory**; `"."` stores the files directly in it. Leave it out to keep `<Directory>/<window>`. |
 | `suffix` | Added to the base name before the file ending: `<Base name><suffix>.<ext>`. Image outputs then add the frame number: `<Base name><suffix>_000001.png`. It cannot contain `\ / : * ? " < > \|`. |
+| `metadata` | Optional container metadata written into the movie file, as name/value pairs: `"metadata": { "title": "Front", "comment": "{frames} frames" }`. `{frames}` in a value is replaced with the number of frames the output contains. Use it for players that read tags from the file. The **Output path config editor** keeps these tags when it saves, but does not edit them. |
 
 Windows the file does not list keep the default path. Choose the file with **Output paths** in the **Output** panel (or **File > Choose Output Path Config…**). An arrow (↗) in the **Outputs** list marks the windows it sets; hover an output to see the file it is written to. A status message names any window in the file that the current SGCT config does not have.
 

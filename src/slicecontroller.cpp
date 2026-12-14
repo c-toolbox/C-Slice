@@ -3489,6 +3489,11 @@ QStringList SliceController::buildArguments(bool verifyOnly) const
         }
         const QString identifier = outputIdentifier(i);
         arguments << QStringLiteral("-out") << identifier << cleanNativePath(outputFilePathFor(identifier));
+        if (const CSlice::OutputPathEntry *entry = m_outputPathConfigData.entryForWindow(identifier)) {
+            for (const QPair<QString, QString> &tag : entry->metadata) {
+                arguments << QStringLiteral("-out-metadata") << identifier << tag.first << tag.second;
+            }
+        }
     }
 
     if (!m_runWithoutEncoding) {

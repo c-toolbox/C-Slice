@@ -44,6 +44,8 @@ public:
         unsigned int maxEncoderThreads = 16;
         bool useOnlyIframes = false;
         int gopSize = 1;
+        // Container metadata tags (key, value) written into the file header.
+        std::vector<std::pair<std::string, std::string>> containerMetadata;
     };
 
     SliceCaptureOutput();
