@@ -4,6 +4,7 @@
  */
 
 #include "copycontroller.h"
+#include "copycredentials.h"
 #include "copysettings.h"
 #include "robocopyrunner.h"
 
@@ -15,9 +16,11 @@
 #include <QJsonDocument>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUuid>
 
 #include <memory>
 
@@ -513,11 +516,19 @@ private Q_SLOTS:
         QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), 1);
     }
 
-    void robocopyOutputKeepsSwedishCharacters()
+    void robocopyOutputKeepsAllCharacters()
     {
-        // Robocopy lists names in the OEM code page; they must come back as written.
-        const QString name = QStringLiteral("Mapp åäö ÅÄÖ/fil_åäö.dat");
-        writeFile(path("source/" + name), "data");
+        // Every name must come back as written, also those the OEM code page cannot hold.
+        const QStringList names {
+            QStringLiteral("Mapp åäö ÅÄÖ/fil_åäö.dat"),
+            QStringLiteral("日本.dat"),
+            QStringLiteral("中国.dat"),
+            QStringLiteral("Ελλάδα/Привет.dat"),
+            QStringLiteral("emoji_😀.dat"),
+        };
+        for (const QString &name : names) {
+            writeFile(path("source/" + name), "data");
+        }
         RobocopyRunner runner;
         QString output;
         bool finished = false;
@@ -526,29 +537,102 @@ private Q_SLOTS:
         runner.start({ QDir::toNativeSeparators(path("source")), QDir::toNativeSeparators(path("copy")),
             "/E", "/L", "/FP", "/NJH", "/NJS" });
         QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
-        QVERIFY2(output.contains(QDir::toNativeSeparators(path("source/" + name))), qPrintable(output));
+        for (const QString &name : names) {
+            QVERIFY2(output.contains(QDir::toNativeSeparators(path("source/" + name))), qPrintable(output));
+        }
     }
 
-    void swedishCharactersInPaths()
+    void robocopyReportsInvalidParameters()
     {
-        writeFile(path("källa åäö/Mapp ÅÄÖ/fil_åäö.dat"), "åäö");
-        writeFile(path("källa åäö/Övrigt.dat"), "övrigt");
+        // Robocopy rejects the options before it opens its log: the error is on stdout only.
+        RobocopyRunner runner;
+        QString output;
+        int exitCode = -1;
+        bool finished = false;
+        connect(&runner, &RobocopyRunner::output, this, [&output](const QString &text) { output += text; });
+        connect(&runner, &RobocopyRunner::finished, this, [&](int code, const QString &) {
+            exitCode = code;
+            finished = true;
+        });
+        runner.start({ QDir::toNativeSeparators(path("source")), QDir::toNativeSeparators(path("copy")), "/NOSUCHOPTION" });
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
+        QCOMPARE(exitCode, 16);
+        QVERIFY2(output.contains("/NOSUCHOPTION"), qPrintable(output));
+    }
+
+    void robocopyAsAccountKeepsAllCharacters()
+    {
+#ifndef Q_OS_WIN
+        QSKIP("Stored accounts require Windows.");
+#else
+        // Network-only credentials are not checked locally, so any user name starts robocopy.
+        const QString account = QStringLiteral("test-%1").arg(QUuid::createUuid().toString(QUuid::Id128));
+        QString error;
+        QVERIFY2(COpyCredentials::store(account, QStringLiteral("NOBODY\\nobody"), QStringLiteral("unused"), &error), qPrintable(error));
+        const auto removeAccount = qScopeGuard([&account] {
+            QString ignored;
+            COpyCredentials::remove(account, &ignored);
+        });
+        const QStringList names { QStringLiteral("日本.dat"), QStringLiteral("中国.dat"), QStringLiteral("fil_åäö 😀.dat") };
+        for (const QString &name : names) {
+            writeFile(path("source/" + name), "data");
+        }
+        RobocopyRunner runner;
+        QString output;
+        QString failure;
+        bool finished = false;
+        connect(&runner, &RobocopyRunner::output, this, [&output](const QString &text) { output += text; });
+        connect(&runner, &RobocopyRunner::finished, this, [&](int, const QString &message) {
+            failure = message;
+            finished = true;
+        });
+        runner.start({ QDir::toNativeSeparators(path("source")), QDir::toNativeSeparators(path("copy")),
+            "/E", "/L", "/FP", "/NJH", "/NJS" }, account);
+        QTRY_VERIFY_WITH_TIMEOUT(finished, 30000);
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        for (const QString &name : names) {
+            QVERIFY2(output.contains(QDir::toNativeSeparators(path("source/" + name))), qPrintable(output));
+        }
+#endif
+    }
+
+    void nonAsciiCharactersInPaths_data()
+    {
+        QTest::addColumn<QString>("source");
+        QTest::addColumn<QStringList>("files");
+        QTest::addColumn<QString>("destination");
+        QTest::newRow("swedish") << QStringLiteral("källa åäö") << QStringList { "Mapp ÅÄÖ/fil_åäö.dat", "Övrigt.dat" }
+                                 << QStringLiteral("mål åäö");
+        // Both names are "??.dat" in the OEM code page.
+        QTest::newRow("cjk") << QStringLiteral("源 日本") << QStringList { "日本.dat", "中国.dat" } << QStringLiteral("目标");
+        QTest::newRow("mixed") << QStringLiteral("Ελλάδα") << QStringList { "Привет/emoji_😀.dat", "ü ñ ç.dat", "😀😀.dat" }
+                               << QStringLiteral("Ziel ü");
+    }
+
+    void nonAsciiCharactersInPaths()
+    {
+        QFETCH(QString, source);
+        QFETCH(QStringList, files);
+        QFETCH(QString, destination);
+        for (const QString &file : std::as_const(files)) {
+            writeFile(path(source + "/" + file), file.toUtf8());
+        }
         writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"remote"}})");
         COpyController controller;
         QVERIFY(controller.importPresets(path("cluster.json")));
         controller.setSamePath(false);
-        QVERIFY(controller.addSource(path("källa åäö")));
-        controller.addDestination("*", path("mål åäö"));
+        QVERIFY(controller.addSource(path(source)));
+        controller.addDestination("*", path(destination));
         QCOMPARE(readyCopies(controller), 1);
         controller.startCopy();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
-        const auto original = inventory(path("källa åäö"));
-        QCOMPARE(original.size(), 2);
-        QCOMPARE(inventory(path("mål åäö")), original);
+        const auto original = inventory(path(source));
+        QCOMPARE(original.size(), files.size());
+        QCOMPARE(inventory(path(destination)), original);
         const QVariantMap task = controller.tasks().first().toMap();
-        QCOMPARE(task.value("totalFiles").toInt(), 2);
-        QCOMPARE(task.value("filesStarted").toInt(), 2);
+        QCOMPARE(task.value("totalFiles").toInt(), files.size());
+        QCOMPARE(task.value("filesStarted").toInt(), files.size());
         QCOMPARE(task.value("progress").toDouble(), 1.0);
     }
 

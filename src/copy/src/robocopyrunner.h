@@ -41,7 +41,13 @@ private:
     void startAsAccount(const QStringList &arguments, const QString &accountName);
     void failLater(const QString &failure);
     void finishOnce(int exitCode, const QString &failure);
-    void maybeFinishAccountProcess();
+    void processExited(int exitCode, const QString &failure);
+    void maybeFinish();
+    void forwardOutput(const QString &text, qint64 bytes);
+#ifdef Q_OS_WIN
+    QStringList withUnicodeLog(const QStringList &arguments);
+    void releaseUnicodeLog();
+#endif
 
     QProcess *m_process = nullptr;
     bool m_finished = false;
@@ -50,6 +56,12 @@ private:
     qint64 m_outputBytes = 0;
     // Output bytes after the last complete line, decoded once the line is complete.
     QByteArray m_pendingOutput;
+    // finished() waits for the exit and for the last output of both streams.
+    bool m_processExited = false;
+    bool m_readerDone = true;
+    bool m_logDone = true;
+    int m_exitCode = -1;
+    QString m_exitFailure;
 
 #ifdef Q_OS_WIN
     // Opened for the I/O counters of a robocopy started with QProcess.
@@ -57,9 +69,9 @@ private:
     void *m_processHandle = nullptr;
     QThread *m_readerThread = nullptr;
     QWinEventNotifier *m_exitNotifier = nullptr;
-    bool m_processExited = false;
-    bool m_readerDone = false;
-    int m_exitCode = -1;
+    // The named pipe robocopy writes its log to with /UNILOG, and the thread that reads it.
+    QString m_logPipeName;
+    QThread *m_logThread = nullptr;
 #endif
 };
 

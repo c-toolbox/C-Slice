@@ -8,9 +8,13 @@
 #include "robocopyrunner.h"
 #include "copycredentials.h"
 
+#include <QAtomicInteger>
+#include <QCoreApplication>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QStringDecoder>
 #include <QThread>
+#include <QUuid>
 
 #include <algorithm>
 #include <cwchar>
@@ -85,7 +89,9 @@ UINT systemOemCodePage()
 
 // Robocopy writes redirected output in the system OEM code page (437 or 850 on Western
 // systems, where "å" is the byte 0x86): not in the ANSI code page, not in the console code
-// page, and /UNICODE does not change that.
+// page, and /UNICODE does not change that. Characters the code page lacks come out as "?",
+// so the file lines are read from the Unicode log instead (see withUnicodeLog); stdout then
+// only has what robocopy reports before it opens the log, such as an invalid parameter.
 QString decodeRobocopyOutput(QByteArrayView bytes)
 {
 #ifdef Q_OS_WIN
@@ -116,6 +122,30 @@ QString takeOutputLines(QByteArray &pending, bool final)
     return text;
 }
 
+// The complete lines of pending, so that the lines of the log and of stdout never mix.
+QString takeLines(QString &pending, bool final)
+{
+    const qsizetype end = final ? pending.size() : qMax(pending.lastIndexOf(QLatin1Char('\n')), pending.lastIndexOf(QLatin1Char('\r'))) + 1;
+    if (end <= 0) {
+        return QString();
+    }
+    const QString text = pending.first(end);
+    pending.remove(0, end);
+    return text;
+}
+
+#ifdef Q_OS_WIN
+// Options with which robocopy already writes a log of its own, or writes the log to stdout too.
+bool writesOwnLog(const QStringList &arguments)
+{
+    return std::any_of(arguments.cbegin(), arguments.cend(), [](const QString &argument) {
+        return argument.startsWith(QStringLiteral("/LOG"), Qt::CaseInsensitive)
+            || argument.startsWith(QStringLiteral("/UNILOG"), Qt::CaseInsensitive)
+            || argument.compare(QStringLiteral("/TEE"), Qt::CaseInsensitive) == 0;
+    });
+}
+#endif
+
 } // namespace
 
 RobocopyRunner::RobocopyRunner(QObject *parent)
@@ -141,6 +171,11 @@ RobocopyRunner::~RobocopyRunner()
         m_readerThread->wait(2000);
         delete m_readerThread;
     }
+    releaseUnicodeLog();
+    if (m_logThread) {
+        m_logThread->wait(2000);
+        delete m_logThread;
+    }
     delete m_exitNotifier;
     if (m_processHandle) {
         CloseHandle(m_processHandle);
@@ -153,8 +188,13 @@ RobocopyRunner::~RobocopyRunner()
 
 void RobocopyRunner::start(const QStringList &arguments, const QString &accountName)
 {
+#ifdef Q_OS_WIN
+    const QStringList robocopyArguments = withUnicodeLog(arguments);
+#else
+    const QStringList &robocopyArguments = arguments;
+#endif
     if (!accountName.isEmpty()) {
-        startAsAccount(arguments, accountName);
+        startAsAccount(robocopyArguments, accountName);
         return;
     }
 
@@ -162,12 +202,8 @@ void RobocopyRunner::start(const QStringList &arguments, const QString &accountN
     m_process->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
         const QByteArray bytes = m_process->readAllStandardOutput();
-        m_outputBytes += bytes.size();
         m_pendingOutput += bytes;
-        const QString text = takeOutputLines(m_pendingOutput, false);
-        if (!text.isEmpty()) {
-            Q_EMIT output(text);
-        }
+        forwardOutput(takeOutputLines(m_pendingOutput, false), bytes.size());
     });
 #ifdef Q_OS_WIN
     connect(m_process, &QProcess::started, this, [this]() {
@@ -175,18 +211,15 @@ void RobocopyRunner::start(const QStringList &arguments, const QString &accountN
     });
 #endif
     connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-        const QString rest = takeOutputLines(m_pendingOutput, true);
-        if (!rest.isEmpty()) {
-            Q_EMIT output(rest);
-        }
-        finishOnce(exitCode, exitStatus == QProcess::CrashExit ? QStringLiteral("robocopy was terminated.") : QString());
+        forwardOutput(takeOutputLines(m_pendingOutput, true), 0);
+        processExited(exitCode, exitStatus == QProcess::CrashExit ? QStringLiteral("robocopy was terminated.") : QString());
     });
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) {
-            finishOnce(-1, QStringLiteral("Could not start robocopy: %1").arg(m_process->errorString()));
+            processExited(-1, QStringLiteral("Could not start robocopy: %1").arg(m_process->errorString()));
         }
     });
-    m_process->start(QStringLiteral("robocopy"), arguments);
+    m_process->start(QStringLiteral("robocopy"), robocopyArguments);
 }
 
 void RobocopyRunner::kill()
@@ -213,6 +246,84 @@ qint64 RobocopyRunner::writtenBytes() const
 #endif
     return -1;
 }
+
+void RobocopyRunner::forwardOutput(const QString &text, qint64 bytes)
+{
+    m_outputBytes += bytes;
+    if (!text.isEmpty()) {
+        Q_EMIT output(text);
+    }
+}
+
+#ifdef Q_OS_WIN
+QStringList RobocopyRunner::withUnicodeLog(const QStringList &arguments)
+{
+    // Robocopy writes its log in UTF-16 with /UNILOG, so every file name survives. The log
+    // goes to a named pipe of this process, read while robocopy runs. Only the current user
+    // can write to the pipe: robocopy started with a stored account keeps that local identity.
+    if (writesOwnLog(arguments)) {
+        return arguments;
+    }
+    static QAtomicInteger<quint32> counter;
+    const QString name = QStringLiteral("\\\\.\\pipe\\C-Opy-robocopy-%1-%2-%3")
+                             .arg(QCoreApplication::applicationPid())
+                             .arg(counter.fetchAndAddRelaxed(1))
+                             .arg(QUuid::createUuid().toString(QUuid::Id128));
+    const std::wstring wideName = name.toStdWString();
+    const HANDLE pipe = CreateNamedPipeW(wideName.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, 0, 64 * 1024, 0, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        // Robocopy still runs; only names outside the OEM code page are shown as "?".
+        return arguments;
+    }
+
+    m_logPipeName = name;
+    m_logDone = false;
+    m_logThread = QThread::create([this, pipe]() {
+        if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+            // Stateful, so a character split between two reads is kept whole; drops the BOM.
+            QStringDecoder decoder(QStringDecoder::Utf16LE);
+            QString pending;
+            char buffer[8192];
+            DWORD bytesRead = 0;
+            const auto forward = [this](const QString &text, DWORD bytes) {
+                QMetaObject::invokeMethod(this, [this, text, bytes]() {
+                    forwardOutput(text, bytes);
+                }, Qt::QueuedConnection);
+            };
+            while (ReadFile(pipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
+                pending += decoder.decode(QByteArrayView(buffer, static_cast<qsizetype>(bytesRead)));
+                forward(takeLines(pending, false), bytesRead);
+            }
+            forward(takeLines(pending, true), 0);
+        }
+        CloseHandle(pipe);
+    });
+    connect(m_logThread, &QThread::finished, this, [this]() {
+        m_logDone = true;
+        maybeFinish();
+    });
+    m_logThread->start();
+    return QStringList(arguments) << QStringLiteral("/UNILOG:") + name;
+}
+
+void RobocopyRunner::releaseUnicodeLog()
+{
+    // A robocopy that ended before it opened its log (an invalid option, or one that never
+    // started) leaves the reader waiting for it: connecting and leaving ends that wait. When
+    // robocopy did open the log, the pipe is busy and the reader ends with robocopy's output.
+    if (m_logPipeName.isEmpty() || m_logDone) {
+        return;
+    }
+    const std::wstring wideName = m_logPipeName.toStdWString();
+    const HANDLE client = CreateFileW(wideName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (client != INVALID_HANDLE_VALUE) {
+        CloseHandle(client);
+    }
+}
+#endif
 
 void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString &accountName)
 {
@@ -287,16 +398,14 @@ void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString 
     CloseHandle(processInfo.hThread);
     m_processHandle = processInfo.hProcess;
 
+    m_readerDone = false;
     m_readerThread = QThread::create([this, readPipe]() {
         char buffer[4096];
         DWORD bytesRead = 0;
         QByteArray pending;
         const auto forward = [this](const QString &text, DWORD bytes) {
             QMetaObject::invokeMethod(this, [this, text, bytes]() {
-                m_outputBytes += bytes;
-                if (!text.isEmpty()) {
-                    Q_EMIT output(text);
-                }
+                forwardOutput(text, bytes);
             }, Qt::QueuedConnection);
         };
         while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0) {
@@ -308,7 +417,7 @@ void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString 
     });
     connect(m_readerThread, &QThread::finished, this, [this]() {
         m_readerDone = true;
-        maybeFinishAccountProcess();
+        maybeFinish();
     });
     m_readerThread->start();
 
@@ -317,9 +426,7 @@ void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString 
         m_exitNotifier->setEnabled(false);
         DWORD exitCode = 1;
         GetExitCodeProcess(m_processHandle, &exitCode);
-        m_exitCode = static_cast<int>(exitCode);
-        m_processExited = true;
-        maybeFinishAccountProcess();
+        processExited(static_cast<int>(exitCode), m_killed ? QStringLiteral("robocopy was terminated.") : QString());
     });
 #else
     Q_UNUSED(arguments)
@@ -327,21 +434,33 @@ void RobocopyRunner::startAsAccount(const QStringList &arguments, const QString 
 #endif
 }
 
-void RobocopyRunner::maybeFinishAccountProcess()
+void RobocopyRunner::processExited(int exitCode, const QString &failure)
 {
-#ifdef Q_OS_WIN
-    // Wait for both the exit and the last output, so the summary is never cut off.
-    if (m_processExited && m_readerDone) {
-        finishOnce(m_exitCode, m_killed ? QStringLiteral("robocopy was terminated.") : QString());
+    if (m_processExited) {
+        return;
     }
+    m_processExited = true;
+    m_exitCode = exitCode;
+    m_exitFailure = failure;
+#ifdef Q_OS_WIN
+    releaseUnicodeLog();
 #endif
+    maybeFinish();
+}
+
+void RobocopyRunner::maybeFinish()
+{
+    // Wait for the exit and the last output, so the summary is never cut off.
+    if (m_processExited && m_readerDone && m_logDone) {
+        finishOnce(m_exitCode, m_exitFailure);
+    }
 }
 
 void RobocopyRunner::failLater(const QString &failure)
 {
     // Queued so that callers never see finished() from inside start().
     QMetaObject::invokeMethod(this, [this, failure]() {
-        finishOnce(-1, failure);
+        processExited(-1, failure);
     }, Qt::QueuedConnection);
 }
 
