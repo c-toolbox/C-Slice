@@ -1035,24 +1035,24 @@ sgct::config::Cluster buildFlatCluster(int width, int height)
 
     const float aspect = static_cast<float>(width) / static_cast<float>(height);
     sgct::config::ProjectionPlane plane;
-    plane.lowerLeft = sgct::vec3(-aspect, -1.f, -2.f);
-    plane.upperLeft = sgct::vec3(-aspect, 1.f, -2.f);
-    plane.upperRight = sgct::vec3(aspect, 1.f, -2.f);
+    plane.lowerLeft = glm::vec3(-aspect, -1.f, -2.f);
+    plane.upperLeft = glm::vec3(-aspect, 1.f, -2.f);
+    plane.upperRight = glm::vec3(aspect, 1.f, -2.f);
 
     sgct::config::Viewport viewport;
-    viewport.position = sgct::vec2(0.f, 0.f);
-    viewport.size = sgct::vec2(1.f, 1.f);
+    viewport.position = glm::vec2(0.f, 0.f);
+    viewport.size = glm::vec2(1.f, 1.f);
     viewport.projection = plane;
 
     sgct::config::Window window;
     window.id = 0;
     window.name = std::string(FlatOutputName);
     window.isFullScreen = false;
-    window.pos = sgct::ivec2(0, 0);
-    window.size = sgct::ivec2(
+    window.pos = glm::ivec2(0, 0);
+    window.size = glm::ivec2(
         std::max(1, static_cast<int>(width * previewScale)),
         std::max(1, static_cast<int>(height * previewScale)));
-    window.resolution = sgct::ivec2(width, height);
+    window.resolution = glm::ivec2(width, height);
     window.viewports.push_back(std::move(viewport));
 
     sgct::config::Node node;
@@ -1062,7 +1062,7 @@ sgct::config::Cluster buildFlatCluster(int width, int height)
 
     sgct::config::Cluster cluster;
     cluster.success = true;
-    cluster.masterAddress = "127.0.0.1";
+    cluster.serverAddress = "127.0.0.1";
     cluster.users.emplace_back();
     cluster.nodes.push_back(std::move(node));
     return cluster;
@@ -1103,13 +1103,8 @@ void ensureSafeViewportUsers(sgct::config::Cluster &cluster)
 
 void applyNodeModeClusterDefaults(sgct::config::Cluster &cluster)
 {
-    sgct::config::Settings settings = cluster.settings.value_or(sgct::config::Settings{});
-    sgct::config::Settings::Display display = settings.display.value_or(sgct::config::Settings::Display{});
-    display.swapInterval = static_cast<std::int8_t>(0);
-    settings.display = display;
-    cluster.settings = settings;
-
     for (sgct::config::Node &node : cluster.nodes) {
+        node.vsync = false;
         for (sgct::config::Window &window : node.windows) {
             window.alpha = false;
             window.takeScreenshot = false;
@@ -1226,7 +1221,7 @@ void decode(const std::vector<std::byte> &data)
 
 void preSync()
 {
-    if (sgct::Engine::instance().isMaster() && receivedTerminate) {
+    if (sgct::Engine::instance().isServer() && receivedTerminate) {
         sgct::Engine::instance().terminate();
     }
 }
@@ -1349,7 +1344,7 @@ bool captureTexture(sgct::Window &window, CSlice::SliceCaptureOutput &output)
         return false;
     }
 
-    const sgct::ivec2 resolution = window.framebufferResolution();
+    const glm::ivec2 resolution = window.framebufferResolution();
     if (resolution.x <= 0 || resolution.y <= 0) {
         return false;
     }
@@ -1453,7 +1448,7 @@ int encodedMovieFrameCount()
 
 void postDraw()
 {
-    if (!sgct::Engine::instance().isMaster()) {
+    if (!sgct::Engine::instance().isServer()) {
         return;
     }
 

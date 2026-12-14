@@ -8,7 +8,7 @@
 #ifndef CSLICE_SLICETYPES_H
 #define CSLICE_SLICETYPES_H
 
-#include <glm/glm.hpp>
+#include <sgct/glm.h>
 
 #include <cstdint>
 #include <vector>

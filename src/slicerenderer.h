@@ -62,7 +62,7 @@ private:
     struct WarpTarget {
         unsigned int framebuffer = 0;
         unsigned int texture = 0;
-        sgct::ivec2 size = sgct::ivec2{ 0, 0 };
+        glm::ivec2 size = glm::ivec2{ 0, 0 };
     };
 
     struct WarpViewportState {
@@ -80,7 +80,7 @@ private:
         std::vector<WarpViewportState> viewports;
     };
 
-    bool ensureWarpTarget(int windowId, sgct::ivec2 size);
+    bool ensureWarpTarget(int windowId, glm::ivec2 size);
     WarpViewportState* warpViewportState(const sgct::RenderData& data);
     bool ensureWarpViewportLoaded(WarpViewportState& state, const sgct::Viewport& viewport);
     void destroyWarpTargets();

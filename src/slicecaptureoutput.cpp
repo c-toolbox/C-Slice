@@ -34,7 +34,7 @@ void SliceCaptureOutput::configure(std::filesystem::path output, GLenum pixelFor
 
 bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const EncoderOptions& options)
 {
-    const sgct::ivec2 resolution = window.framebufferResolution();
+    const glm::ivec2 resolution = window.framebufferResolution();
     if (resolution.x <= 0 || resolution.y <= 0) {
         m_active = false;
         return false;
@@ -75,7 +75,7 @@ bool SliceCaptureOutput::blitReadback(sgct::Window& window, int frameIndex, int 
         return false;
     }
 
-    const sgct::ivec2 resolution = window.framebufferResolution();
+    const glm::ivec2 resolution = window.framebufferResolution();
     if (resolution.x <= 0 || resolution.y <= 0) {
         return false;
     }
@@ -152,7 +152,7 @@ bool SliceCaptureOutput::issueReadback(sgct::Window& window, int frameIndex, int
         return false;
     }
 
-    const sgct::ivec2 resolution = window.framebufferResolution();
+    const glm::ivec2 resolution = window.framebufferResolution();
     if (resolution.x <= 0 || resolution.y <= 0) {
         return false;
     }
@@ -310,12 +310,12 @@ int SliceCaptureOutput::bytesPerPixel() const
     return m_bytesPerPixel;
 }
 
-sgct::ivec2 SliceCaptureOutput::resolution() const
+glm::ivec2 SliceCaptureOutput::resolution() const
 {
     return m_resolution;
 }
 
-void SliceCaptureOutput::setResolution(sgct::ivec2 resolution)
+void SliceCaptureOutput::setResolution(glm::ivec2 resolution)
 {
     m_resolution = resolution;
 }
@@ -325,7 +325,7 @@ std::vector<unsigned char>& SliceCaptureOutput::pixels()
     return m_pixels;
 }
 
-bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot, sgct::ivec2 resolution)
+bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot, glm::ivec2 resolution)
 {
     const std::size_t bytes = static_cast<std::size_t>(resolution.x) *
         static_cast<std::size_t>(resolution.y) * static_cast<std::size_t>(m_bytesPerPixel);
@@ -347,7 +347,7 @@ bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot, sgct::ivec2 r
     return slot.pbo != 0;
 }
 
-bool SliceCaptureOutput::ensureCaptureSlotTarget(ReadbackSlot& slot, sgct::ivec2 resolution)
+bool SliceCaptureOutput::ensureCaptureSlotTarget(ReadbackSlot& slot, glm::ivec2 resolution)
 {
     if (slot.captureTexture == 0) {
         glGenTextures(1, &slot.captureTexture);

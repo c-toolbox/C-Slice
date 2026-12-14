@@ -7,9 +7,7 @@
 
 #include "slicerenderer.h"
 
-#include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
-#include <glm/gtc/type_ptr.hpp>
+#include <sgct/glm.h>
 #include <sgct/internalshaders.h>
 #include <sgct/opengl.h>
 #include <sgct/texturemanager.h>
@@ -625,7 +623,7 @@ void SliceRenderer::renderLayerWithWarp(const sgct::RenderData& data,
     glScissor(previousScissorBox[0], previousScissorBox[1], previousScissorBox[2], previousScissorBox[3]);
 }
 
-bool SliceRenderer::ensureWarpTarget(int windowId, sgct::ivec2 size)
+bool SliceRenderer::ensureWarpTarget(int windowId, glm::ivec2 size)
 {
     if (windowId < 0 || size.x <= 0 || size.y <= 0) {
         return false;
@@ -809,8 +807,8 @@ void SliceRenderer::renderDome(const sgct::RenderData& data, const SliceLayer& l
     m_meshProgram->bind();
     setMeshLayerUniforms(layer, currentEye);
 
-    const sgct::mat4 mvp = data.modelViewProjectionMatrix;
-    glm::mat4 transform = glm::translate(glm::make_mat4(mvp.values.data()), layer.translate);
+    const glm::mat4 mvp = data.modelViewProjectionMatrix;
+    glm::mat4 transform = glm::translate(mvp, layer.translate);
     transform = glm::rotate(transform, glm::radians(layer.rotate.z), glm::vec3(0.0f, 0.0f, 1.0f));
     transform = glm::rotate(transform, glm::radians(layer.rotate.x - domeAngle), glm::vec3(1.0f, 0.0f, 0.0f));
     transform = glm::rotate(transform, glm::radians(layer.rotate.y), glm::vec3(0.0f, 1.0f, 0.0f));
@@ -831,8 +829,8 @@ void SliceRenderer::renderSphereEqr(const sgct::RenderData& data, const SliceLay
     glEnable(GL_CULL_FACE);
     glCullFace(GL_FRONT);
 
-    const sgct::mat4 mvp = data.modelViewProjectionMatrix;
-    glm::mat4 base = glm::translate(glm::make_mat4(mvp.values.data()), layer.translate);
+    const glm::mat4 mvp = data.modelViewProjectionMatrix;
+    glm::mat4 base = glm::translate(mvp, layer.translate);
 
     m_meshProgram->bind();
     setMeshLayerUniforms(layer, currentEye);
@@ -858,8 +856,8 @@ void SliceRenderer::renderSphereEac(const sgct::RenderData& data, const SliceLay
     glEnable(GL_CULL_FACE);
     glCullFace(GL_FRONT);
 
-    const sgct::mat4 mvp = data.modelViewProjectionMatrix;
-    glm::mat4 base = glm::translate(glm::make_mat4(mvp.values.data()), layer.translate);
+    const glm::mat4 mvp = data.modelViewProjectionMatrix;
+    glm::mat4 base = glm::translate(mvp, layer.translate);
 
     m_eacProgram->bind();
     setEacLayerUniforms(layer, currentEye);
@@ -942,7 +940,7 @@ void SliceRenderer::renderPlane(const sgct::RenderData& data, const SliceLayer& 
     m_meshProgram->bind();
     setMeshLayerUniforms(layer, currentEye);
 
-    const sgct::mat4 mvp = data.projectionMatrix * data.viewMatrix;
+    const glm::mat4 mvp = data.projectionMatrix * data.viewMatrix;
     glm::mat4 transform(1.0f);
     transform = glm::rotate(transform, glm::radians(-domeAngle), glm::vec3(1.0f, 0.0f, 0.0f));
     transform = glm::rotate(transform, glm::radians(static_cast<float>(layer.planeAzimuth)), glm::vec3(0.0f, -1.0f, 0.0f));
@@ -953,7 +951,7 @@ void SliceRenderer::renderPlane(const sgct::RenderData& data, const SliceLayer& 
         static_cast<float>(layer.planeVertical) / 100.f,
         static_cast<float>(-layer.planeDistance) / 100.f));
 
-    transform = glm::make_mat4(mvp.values.data()) * transform;
+    transform = mvp * transform;
     glUniformMatrix4fv(m_meshMatrixLoc, 1, GL_FALSE, &transform[0][0]);
     glUniform1i(m_meshOutsideLoc, 0);
     m_planeMesh->draw();

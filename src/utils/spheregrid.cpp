@@ -8,7 +8,7 @@
 #include <utils/spheregrid.h>
 
 #include <sgct/opengl.h>
-#include <glm/glm.hpp>
+#include <sgct/glm.h>
 #include <glm/gtc/constants.hpp>
 #include <algorithm>
 #include <vector>

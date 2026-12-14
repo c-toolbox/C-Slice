@@ -9,7 +9,7 @@
 
 #include <sgct/log.h>
 #include <sgct/opengl.h>
-#include <glm/glm.hpp>
+#include <sgct/glm.h>
 
 DomeGrid::DomeGrid(float r, float FOV, unsigned int azimuthSteps, unsigned int elevationSteps)
     : _elevationSteps(elevationSteps)

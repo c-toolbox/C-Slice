@@ -10,7 +10,7 @@
 
 #include "sliceencoder.h"
 
-#include <sgct/math.h>
+#include <sgct/glm.h>
 #include <sgct/opengl.h>
 
 #include <filesystem>
@@ -76,8 +76,8 @@ public:
     const std::filesystem::path& outputPath() const;
     GLenum pixelFormat() const;
     int bytesPerPixel() const;
-    sgct::ivec2 resolution() const;
-    void setResolution(sgct::ivec2 resolution);
+    glm::ivec2 resolution() const;
+    void setResolution(glm::ivec2 resolution);
     std::vector<unsigned char>& pixels();
 
 private:
@@ -87,15 +87,15 @@ private:
         GLuint captureFramebuffer = 0;
         GLuint blitFramebuffer = 0;
         std::size_t bytes = 0;
-        sgct::ivec2 resolution;
+        glm::ivec2 resolution;
         GLsync fence = nullptr;
         bool pending = false;
         int frameIndex = -1;
         int sequenceIndex = -1;
     };
 
-    bool ensureReadbackSlotPbo(ReadbackSlot& slot, sgct::ivec2 resolution);
-    bool ensureCaptureSlotTarget(ReadbackSlot& slot, sgct::ivec2 resolution);
+    bool ensureReadbackSlotPbo(ReadbackSlot& slot, glm::ivec2 resolution);
+    bool ensureCaptureSlotTarget(ReadbackSlot& slot, glm::ivec2 resolution);
     bool readbackSlotReady(ReadbackSlot& slot, bool block);
     bool collectReadyReadbacks(sgct::Window& window, bool block);
     void destroyReadbackSlot(ReadbackSlot& slot);
@@ -104,7 +104,7 @@ private:
     std::filesystem::path m_output;
     std::unique_ptr<SliceEncoder> m_encoder;
     std::vector<unsigned char> m_pixels;
-    sgct::ivec2 m_resolution = sgct::ivec2{ 0, 0 };
+    glm::ivec2 m_resolution = glm::ivec2{ 0, 0 };
     std::vector<ReadbackSlot> m_readbackSlots;
     std::map<int, std::vector<unsigned char>> m_completedFrames;
     GLenum m_pixelFormat = GL_RGBA;
