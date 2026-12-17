@@ -876,6 +876,160 @@ private Q_SLOTS:
         QVERIFY(controller.tasks().isEmpty());
     }
 
+    void reverseMirrorsFromANodeToThisComputer()
+    {
+        writeFile(path("nodes/one.json"), R"({"name":"one","ip":"127.0.0.2"})");
+        writeFile(path("nodes/two.json"), R"({"name":"two","ip":"127.0.0.3"})");
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"one","other":"two"}})");
+        writeFile(path("on-nodes/one/show/from-one.txt"), "one");
+        writeFile(path("on-nodes/two/show/a.txt"), "a");
+        writeFile(path("on-nodes/two/show/sub/b.txt"), "bb");
+        writeFile(path("on-nodes/two/new/c.txt"), "ccc");
+        writeFile(path("here/show/stale.txt"), "stale");
+        writeFile(path("here/show/a.txt"), "old a");
+        COpyController controller;
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.applyPreset("test-cluster");
+        controller.setSamePath(false);
+        controller.addDestination("*", path("on-nodes/{node}/{folder}"));
+        controller.addDestination("*", path("second/{node}/{folder}"));
+
+        controller.setReverse(true);
+        QVERIFY(controller.reverse());
+        QCOMPARE(controller.reverseNode(), QString("one"));
+        controller.setReverseNode("TWO");
+        QCOMPARE(controller.reverseNode(), QString("two"));
+        // A node that is not in the cluster falls back to the first other node.
+        controller.setReverseNode("elsewhere");
+        QCOMPARE(controller.reverseNode(), QString("one"));
+        controller.setReverseNode("two");
+
+        QVERIFY(controller.addSource(path("here/show")));
+        // Not on this computer yet: found on the node, as a folder.
+        QVERIFY(controller.addSource(path("here/new")));
+        QVERIFY(!controller.addSource(path("here/nowhere")));
+        // Manifests are only copied to the nodes.
+        QVERIFY(controller.loadManifest(manifest()));
+        QCOMPARE(controller.manifests().size(), 3);
+        QCOMPARE(controller.manifests().at(1).toMap().value("kind").toString(), QString("folder"));
+
+        // One copy per folder, from node two's first destination into the opened folder.
+        QCOMPARE(readyCopies(controller), 2);
+        int manifestSkips = 0;
+        for (const QVariant &entry : controller.plannedCopies()) {
+            const QVariantMap copy = entry.toMap();
+            if (copy.value("identifier").toString() == QStringLiteral("output")) {
+                QVERIFY(copy.value("skipped").toString().contains("only copied to the nodes"));
+                ++manifestSkips;
+                continue;
+            }
+            QVERIFY(copy.value("reverse").toBool());
+            QCOMPARE(copy.value("node").toString(), QString("two"));
+            if (copy.value("skipped").toString().isEmpty()) {
+                const QString name = copy.value("jobName").toString();
+                QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(copy.value("source").toString())), QDir::cleanPath(path("on-nodes/two/" + name)));
+                QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(copy.value("destination").toString())), QDir::cleanPath(path("here/" + name)));
+            } else {
+                QVERIFY(copy.value("skipped").toString().contains("only the first destination"));
+            }
+        }
+        QCOMPARE(manifestSkips, 1);
+
+        // The check looks at the node's sources and at this computer.
+        controller.checkTargets();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        const QVariantMap onNode = targetAt(controller, "two");
+        QCOMPARE(onNode.value("state").toString(), QString("present"));
+        QVERIFY(onNode.value("copySource").toBool());
+        QVERIFY(!targetAt(controller, QString(), true).value("copySource").toBool());
+
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(controller.tasks().size(), 2);
+        // The listing on the node gives the totals.
+        for (const QVariant &entry : controller.tasks()) {
+            const QVariantMap task = entry.toMap();
+            QCOMPARE(task.value("totalFiles").toInt(), task.value("jobName").toString() == QStringLiteral("show") ? 2 : 1);
+            QCOMPARE(task.value("progress").toDouble(), 1.0);
+        }
+        // Mirrored: what the node lacks is gone here, and the node and the other node are untouched.
+        QCOMPARE(inventory(path("here/show")), inventory(path("on-nodes/two/show")));
+        QCOMPARE(inventory(path("here/new")), inventory(path("on-nodes/two/new")));
+        QVERIFY(!QFileInfo::exists(path("here/show/stale.txt")));
+        QCOMPARE(inventory(path("on-nodes/two/show")).size(), 2);
+        QVERIFY(QFileInfo::exists(path("on-nodes/one/show/from-one.txt")));
+        QVERIFY(!QFileInfo::exists(path("here/show/from-one.txt")));
+
+        // Recorded with its direction and node, and loaded with them.
+        const QVariantMap recent = controller.recentCopies().first().toMap();
+        QVERIFY(recent.value("reverse").toBool());
+        QCOMPARE(recent.value("node").toString(), QString("two"));
+        controller.setReverse(false);
+        controller.setReverseNode(QString());
+        QVERIFY(controller.loadRecentCopy(0));
+        QVERIFY(controller.reverse());
+        QCOMPARE(controller.reverseNode(), QString("two"));
+
+        // Deleting the copy on this computer keeps it listed: it is where the copy goes.
+        controller.clearFinished();
+        controller.checkTargets();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        const int sources = controller.manifests().size();
+        QVariantList local;
+        for (const QVariant &entry : controller.targets()) {
+            if (entry.toMap().value("source").toBool()) {
+                local << entry.toMap().value("id");
+            }
+        }
+        QVERIFY(!local.isEmpty());
+        controller.deleteTargets(local);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        QVERIFY(!QFileInfo::exists(path("here/show")));
+        QCOMPARE(controller.manifests().size(), sources);
+        QVERIFY(QFileInfo::exists(path("on-nodes/two/show/a.txt")));
+
+        // Back to copying to the nodes: the same folders now go to the nodes.
+        controller.setReverse(false);
+        for (const QVariant &entry : controller.plannedCopies()) {
+            QVERIFY(!entry.toMap().value("reverse").toBool());
+        }
+    }
+
+    void reverseOpensPathsOnANodesDriveShare()
+    {
+        writeFile(path("nodes/one.json"), R"({"name":"one","ip":"127.0.0.2"})");
+        writeFile(path("nodes/two.json"), R"({"name":"two","ip":"127.0.0.3"})");
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"one","other":"two"}})");
+        COpyController controller;
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.applyPreset("test-cluster");
+        controller.setSamePath(true);
+        // Each node's "drive" is a folder of the fixture, so the same path on it is local too.
+        const QString drive = QDir::fromNativeSeparators(path("here")).left(2);
+        controller.setDriveShare(drive, path("drives/{node}"));
+        const QString below = QDir::fromNativeSeparators(path("here/show")).mid(3);
+        writeFile(path("drives/two/" + below + "/a.txt"), "a");
+        writeFile(path("drives/two/" + below + "/sub/b.txt"), "bb");
+        controller.setReverse(true);
+        QCOMPARE(controller.reverseNode(), QString("one"));
+
+        // Opened on node two's share: copied to the same path here, from node two.
+        QVERIFY(controller.addSource(path("drives/two/" + below)));
+        QCOMPARE(controller.reverseNode(), QString("two"));
+        QCOMPARE(controller.manifests().size(), 1);
+        QCOMPARE(QDir::cleanPath(QDir::fromNativeSeparators(controller.manifests().first().toMap().value("path").toString())),
+            QDir::cleanPath(path("here/show")));
+        QCOMPARE(readyCopies(controller), 1);
+        // The share root is never opened as a folder of this computer's drive root.
+        QVERIFY(!controller.addSource(path("drives/two")));
+
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(inventory(path("here/show")), inventory(path("drives/two/" + below)));
+    }
+
     void recentCopiesAreRecordedRerunAndKept()
     {
         writeFile(path("source/file.dat"), "contents");

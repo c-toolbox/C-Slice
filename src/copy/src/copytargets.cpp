@@ -383,4 +383,19 @@ bool remove(const Target &target, const std::atomic_bool &cancel, QString *error
 #endif
 }
 
+bool runAs(const QString &accountName, const std::function<void()> &work, QString *error)
+{
+#ifdef Q_OS_WIN
+    NetworkLogon logon;
+    if (!logon.begin(accountName, error)) {
+        return false;
+    }
+#else
+    Q_UNUSED(accountName)
+    Q_UNUSED(error)
+#endif
+    work();
+    return true;
+}
+
 } // namespace COpyTargets

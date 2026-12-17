@@ -11,6 +11,7 @@
 #include <QString>
 
 #include <atomic>
+#include <functional>
 
 // Looks at and deletes what a copy writes to: a destination folder, the files of a pattern in
 // it, or an opened source on this computer. Meant for worker threads: a stored account is
@@ -43,6 +44,11 @@ struct Inspection {
 Inspection inspect(const Target &target, const std::atomic_bool &cancel);
 // True when nothing of the target is left, also when there was nothing to delete.
 bool remove(const Target &target, const std::atomic_bool &cancel, QString *error);
+
+// Runs work on the calling thread with the stored account's network-only credentials, or as
+// the current user without an account. False, with *error set and work not run, when the
+// account cannot be used.
+bool runAs(const QString &accountName, const std::function<void()> &work, QString *error);
 
 } // namespace COpyTargets
 

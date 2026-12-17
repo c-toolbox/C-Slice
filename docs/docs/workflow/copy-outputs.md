@@ -26,7 +26,7 @@ The window walks you through five steps, top to bottom:
    - A **file** is copied to every node of the cluster with the *single files* robocopy profile (default **Large files**).
    - A **folder** is mirrored to every node of the cluster with the *folders* profile (default **Many small files**); choose the profiles under **Settings → Robocopy**.
    - A **manifest** copies each output to its own node. Movie outputs use the single files profile, image sequences the folders profile.
-2. **Cluster to copy to**: choose the cluster in the combo box. Below it you see its nodes, nodes that are missing from the node folder, its description, and whether this computer is one of them (see [Clusters and this computer](#clusters-and-this-computer)). Two examples come with C-Opy: `nrkp_2026_cluster` (the GUI machine and the six render nodes) and `nrkp_2026_render_nodes` (the render nodes only). **Save as…** stores your changes as your own cluster, **Import…** loads clusters from a JSON file.
+2. **Cluster to copy to**: choose the cluster in the combo box. Below it you see its nodes, nodes that are missing from the node folder, its description, and whether this computer is one of them (see [Clusters and this computer](#clusters-and-this-computer)). Two examples come with C-Opy: `nrkp_2026_cluster` (the GUI machine and the six render nodes) and `nrkp_2026_render_nodes` (the render nodes only). **Save as…** stores your changes as your own cluster, **Import…** loads clusters from a JSON file. Here you also choose the direction: **Copy from this computer to the nodes** (the default), or **Reverse: mirror from** one node **to this computer** (see [Reverse: mirroring from a node](#reverse-mirroring-from-a-node)).
 3. **Destinations**: for a file or folder, choose **Same path on every node** (through the cluster's [drive shares](#same-path-on-every-node)) or **A fixed destination on every node** (the default rule; `\\{ip}\media\{folder}` sends a folder `MyShow` to `\\<node address>\media\MyShow`), and the account to copy with. For a manifest you see the default rule, the cluster's manifest destination and every output, each with its node, account and destinations. Below them, **Planned copies** lists every copy that **Start** will make (source, node, destination, mirror and profile) and every copy that is skipped, with the reason.
 4. **Check the nodes**: **Check nodes** connects to every node of the planned copies and shows, per node, whether it can be reached, and per destination what is already there (files, folders and size). For an opened file or folder it also lists the source on this computer. See [Checking and deleting on the nodes](#checking-and-deleting-on-the-nodes).
 5. **Copy**: **Start** queues the planned copies. **Stop**, **Retry failed** and **Clear finished** manage the running and finished copies.
@@ -41,10 +41,11 @@ Details of the destinations:
 
 ## Recent copies
 
-Every **Start copy** that queues tasks is added to the recent copies, with its sources (files, folders and manifests), the cluster and the **same path** option. Copying the same sources to the same cluster again moves the entry to the top instead of adding another. Press **Recent…** in step 1 to see the last 25:
+Every **Start copy** that queues tasks is added to the recent copies, with its sources (files, folders and manifests), the cluster, the **same path** option and, for a [reverse copy](#reverse-mirroring-from-a-node), the node it came from (shown as *From &lt;node&gt; of &lt;cluster&gt;*). Copying the same sources to the same cluster in the same direction again moves the entry to the top instead of adding another. Press **Recent…** in step 1 to see the last 25:
 
 - **Load** replaces the sources that are not copying with the recent copy's sources and applies its cluster (unsaved edits of the current cluster are kept when it is the same cluster). With **Start automatically**, copying starts as usual.
 - **Copy again** loads the recent copy and starts copying.
+- A reverse copy is loaded in reverse, from the same node. If that node is no longer in its cluster, it is not loaded, so this computer is never mirrored from a different node.
 - Entries can be removed one by one, or all with **Clear list**.
 
 The list is kept in `recent-copies.json` next to `copy.conf`. Sources that no longer exist are reported in the log and skipped.
@@ -88,6 +89,19 @@ With **Same path on every node** selected in step 3, a folder `D:\Media\Show` is
 If an opened file or folder is on a drive the cluster has no share for (for example `F:`), step 3 warns about it and offers to add `\\{ip}\f$`, and **Planned copies** shows it as skipped. Sources on a network path (`\\server\share\…`) have no drive letter and cannot be copied to the same path; use **A fixed destination on every node** for them.
 
 Administrative shares (`d$`, `e$`) are only open to administrators of the node, so they normally need a stored [account](#password-protected-shares) that is an administrator on the nodes (e.g. `NRKP-NODE1\Administrator`, or a domain account in the nodes' Administrators group). Choose it as the account in step 3. For local accounts on workgroup machines, Windows may also require the `LocalAccountTokenFilterPolicy` registry setting on the nodes for remote administrative access.
+
+## Reverse: mirroring from a node
+
+Sometimes a node has the newer version, for example when a show was edited on a node, and this computer should be brought up to date from it. Choose **Reverse: mirror from** in step 2 and pick the node in the combo box next to it (the cluster's nodes other than this computer; the first one is preselected). Files and folders then go the other way: from the node to this computer.
+
+- The opened file or folder is where the copy goes **on this computer**. It is read on the node at the same place a normal copy would write it: with **Same path on the node** through the drive share (`D:\Media\Show` comes from `\\<node address>\d$\Media\Show`), otherwise from the default rule's first destination (`\\{ip}\media\{folder}`). Further destinations of the default rule are skipped, since mirroring several folders into one would leave only the last.
+- A folder is **mirrored**: afterwards it is identical to the node's folder, so files here that the node does not have are deleted. A single file is copied.
+- The file or folder does not have to exist here yet. Open it on the node through its drive share (for example `\\10.0.0.5\d$\Media\Show` in the folder dialog, or by dropping it on the window): C-Opy copies it to the same path on this computer (`D:\Media\Show`) and selects that node. A path that does not exist here can also be given on the command line or loaded from **Recent…**; C-Opy then looks for it on the node.
+- Manifests are only copied to the nodes. In reverse, their outputs are listed in **Planned copies** as skipped.
+- **Planned copies** shows each copy as *Show ← node* with where it comes from. **Check nodes** lists what is on the node (the source) and on this computer (the destination). **Delete all…** deletes what was found on this computer; deleting on the node is offered as **Also delete the source on &lt;node&gt;**, off by default. Deleting the copy on this computer keeps it in step 1, since that is where the copy goes.
+- Before copying, the source on the node is listed in the background (with the copy's account), for the progress and the time left, so a slow node does not hold up the window.
+
+C-Opy always starts in the normal direction, copying to the nodes; reverse is not saved.
 
 ## Robocopy profiles and mirroring
 

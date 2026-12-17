@@ -94,23 +94,29 @@ Kirigami.ApplicationWindow {
         return target.message.length > 0 ? qsTr("%1 · %2").arg(text).arg(target.message) : text
     }
 
-    // all: "Delete all…", where the sources on this computer are an option of their own.
+    // "this computer", the node, or "the destination" for one without a node.
+    function targetWhere(target) {
+        return target.source ? qsTr("this computer") : (target.node || qsTr("the destination"))
+    }
+
+    // all: "Delete all…", where the sources of the copies are an option of their own: the
+    // opened files and folders on this computer, or in reverse what is on the node.
     function confirmDelete(targets, all) {
-        const nodeTargets = targets.filter(function(target) { return !target.source })
-        const sourceTargets = targets.filter(function(target) { return target.source })
-        const optionalSources = all && nodeTargets.length > 0 ? sourceTargets : []
-        const chosen = optionalSources.length > 0 ? nodeTargets : targets
+        const destinationTargets = targets.filter(function(target) { return !target.copySource })
+        const sourceTargets = targets.filter(function(target) { return target.copySource })
+        const optionalSources = all && destinationTargets.length > 0 ? sourceTargets : []
+        const chosen = optionalSources.length > 0 ? destinationTargets : targets
         var files = 0
         var bytes = 0
         chosen.forEach(function(target) { files += target.fileCount; bytes += target.totalBytes })
         if (chosen.length === 1) {
-            const where = chosen[0].source ? qsTr("this computer") : (chosen[0].node || qsTr("the destination"))
-            deleteTargetsDialog.summary = qsTr("Delete %1 on %2 (%3 file(s), %4)?").arg(chosen[0].path).arg(where).arg(files).arg(controller.formatDataSize(bytes))
+            deleteTargetsDialog.summary = qsTr("Delete %1 on %2 (%3 file(s), %4)?").arg(chosen[0].path).arg(window.targetWhere(chosen[0])).arg(files).arg(controller.formatDataSize(bytes))
         } else {
             const nodes = []
-            nodeTargets.forEach(function(target) { if (target.node.length > 0 && nodes.indexOf(target.node) < 0) nodes.push(target.node) })
-            deleteTargetsDialog.summary = qsTr("Delete %1 destination(s) on %2 node(s) (%3 file(s), %4)?")
-                .arg(chosen.length).arg(nodes.length).arg(files).arg(controller.formatDataSize(bytes))
+            chosen.forEach(function(target) { if (!target.source && target.node.length > 0 && nodes.indexOf(target.node) < 0) nodes.push(target.node) })
+            deleteTargetsDialog.summary = nodes.length === 0 && chosen.every(function(target) { return target.source })
+                ? qsTr("Delete %1 file(s) or folder(s) on this computer (%2 file(s), %3)?").arg(chosen.length).arg(files).arg(controller.formatDataSize(bytes))
+                : qsTr("Delete %1 destination(s) on %2 node(s) (%3 file(s), %4)?").arg(chosen.length).arg(nodes.length).arg(files).arg(controller.formatDataSize(bytes))
         }
         deleteTargetsDialog.targetIds = chosen.map(function(target) { return target.id })
         deleteTargetsDialog.sources = optionalSources
@@ -401,7 +407,7 @@ Kirigami.ApplicationWindow {
 
     FileDialog {
         id: sourceFileDialog
-        title: qsTr("Open files to copy to the cluster")
+        title: controller.reverse ? qsTr("Open files to copy from %1").arg(controller.reverseNode) : qsTr("Open files to copy to the cluster")
         nameFilters: [ qsTr("All files (*)") ]
         fileMode: FileDialog.OpenFiles
         currentFolder: controller.sourceDialogFolder
@@ -413,7 +419,7 @@ Kirigami.ApplicationWindow {
 
     FolderDialog {
         id: sourceFolderDialog
-        title: qsTr("Open a folder to mirror to the cluster")
+        title: controller.reverse ? qsTr("Open a folder to mirror from %1").arg(controller.reverseNode) : qsTr("Open a folder to mirror to the cluster")
         currentFolder: controller.sourceDialogFolder
         onAccepted: {
             controller.rememberSourceDialogFolder(selectedFolder, false)
@@ -529,7 +535,8 @@ Kirigami.ApplicationWindow {
                                 Layout.fillWidth: true
                             }
                             Label {
-                                text: (modelData.cluster.length > 0 ? qsTr("To %1").arg(modelData.cluster) : qsTr("No cluster"))
+                                text: (modelData.reverse ? qsTr("From %1 of %2").arg(modelData.node).arg(modelData.cluster)
+                                       : (modelData.cluster.length > 0 ? qsTr("To %1").arg(modelData.cluster) : qsTr("No cluster")))
                                       + " · " + modelData.timeText
                                 elide: Text.ElideRight
                                 font.pixelSize: Kirigami.Theme.smallFont.pixelSize
@@ -632,8 +639,10 @@ Kirigami.ApplicationWindow {
                 visible: deleteTargetsDialog.sources.length > 0
                 Layout.fillWidth: true
                 text: deleteTargetsDialog.sources.length === 1
-                    ? qsTr("Also delete the source on this computer: %1").arg(deleteTargetsDialog.sources[0].path)
-                    : qsTr("Also delete the %1 sources on this computer").arg(deleteTargetsDialog.sources.length)
+                    ? qsTr("Also delete the source on %1: %2").arg(window.targetWhere(deleteTargetsDialog.sources[0])).arg(deleteTargetsDialog.sources[0].path)
+                    : (deleteTargetsDialog.sources.every(function(target) { return target.source })
+                       ? qsTr("Also delete the %1 sources on this computer").arg(deleteTargetsDialog.sources.length)
+                       : qsTr("Also delete the %1 sources on the nodes").arg(deleteTargetsDialog.sources.length))
             }
             Label {
                 text: qsTr("Files are deleted for good, not moved to the Recycle Bin. Junctions and links are removed without touching what they point to.")
@@ -754,16 +763,47 @@ Kirigami.ApplicationWindow {
 
                         Label {
                             visible: controller.sourceMode.length > 0
-                            text: controller.sourceMode === "file"
-                                ? qsTr("Files are copied to every node of the cluster with the %1 profile.").arg(controller.fileRobocopyProfile)
-                                : (controller.sourceMode === "folder"
-                                   ? qsTr("Folders are mirrored to every node of the cluster with the %1 profile.").arg(controller.folderRobocopyProfile)
-                                   : qsTr("Each output of the manifest is copied to its own node: movies with the %1 profile, image sequences with %2.")
-                                         .arg(controller.fileRobocopyProfile).arg(controller.folderRobocopyProfile))
+                            text: {
+                                if (controller.reverse && controller.sourceMode !== "manifest") {
+                                    const from = controller.reverseNode.length > 0 ? controller.reverseNode : qsTr("a node (step 2)")
+                                    return controller.sourceMode === "file"
+                                        ? qsTr("Files are copied from %1 to this computer with the %2 profile.").arg(from).arg(controller.fileRobocopyProfile)
+                                        : qsTr("Folders are mirrored from %1 to this computer with the %2 profile: files that %1 does not have are deleted here.").arg(from).arg(controller.folderRobocopyProfile)
+                                }
+                                return controller.sourceMode === "file"
+                                    ? qsTr("Files are copied to every node of the cluster with the %1 profile.").arg(controller.fileRobocopyProfile)
+                                    : (controller.sourceMode === "folder"
+                                       ? qsTr("Folders are mirrored to every node of the cluster with the %1 profile.").arg(controller.folderRobocopyProfile)
+                                       : qsTr("Each output of the manifest is copied to its own node: movies with the %1 profile, image sequences with %2.")
+                                             .arg(controller.fileRobocopyProfile).arg(controller.folderRobocopyProfile))
+                            }
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
                             font.pixelSize: Kirigami.Theme.smallFont.pixelSize
                             opacity: 0.76
+                        }
+
+                        Label {
+                            visible: controller.reverse && controller.sourceMode !== "manifest"
+                            text: qsTr("Open the file or folder on this computer, or on the node through its drive share (e.g. \\\\<ip>\\d$\\Media\\Show) when it is not here yet.")
+                            wrapMode: Text.Wrap
+                            Layout.fillWidth: true
+                            font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                            opacity: 0.65
+                        }
+
+                        Kirigami.InlineMessage {
+                            Layout.fillWidth: true
+                            visible: controller.reverse && window.manifestMode
+                            type: Kirigami.MessageType.Warning
+                            text: qsTr("Manifest outputs are only copied to the nodes, not from them.")
+                            actions: [
+                                Kirigami.Action {
+                                    text: qsTr("Copy to the nodes")
+                                    icon.name: "document-send"
+                                    onTriggered: controller.reverse = false
+                                }
+                            ]
                         }
 
                         // Drop zone for files, folders and manifests; dropping anywhere on the window works too.
@@ -861,7 +901,7 @@ Kirigami.ApplicationWindow {
 
                 // ---- Step 2 ---------------------------------------------------------------
                 SectionPane {
-                    title: qsTr("2. Cluster to copy to")
+                    title: controller.reverse ? qsTr("2. Cluster to copy from") : qsTr("2. Cluster to copy to")
                     iconName: "network-server"
                     trailingText: controller.currentPreset.length > 0
                         ? (controller.presetModified ? qsTr("%1 (modified)").arg(controller.currentPreset) : controller.currentPreset)
@@ -941,6 +981,47 @@ Kirigami.ApplicationWindow {
                             }
                         }
 
+                        // Direction: from this computer to the nodes, or from one node to this computer.
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+
+                            RadioButton {
+                                text: qsTr("Copy from this computer to the nodes")
+                                checked: !controller.reverse
+                                onClicked: controller.reverse = false
+                            }
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: Kirigami.Units.smallSpacing
+
+                                RadioButton {
+                                    text: qsTr("Reverse: mirror from")
+                                    checked: controller.reverse
+                                    onClicked: controller.reverse = true
+                                    ToolTip.text: qsTr("Files and folders are copied from the chosen node to the same place on this computer. Manifests are only copied to the nodes.")
+                                    ToolTip.visible: hovered
+                                }
+                                ComboBox {
+                                    id: reverseNodeCombo
+                                    // The nodes of the cluster other than this computer.
+                                    readonly property var choices: controller.clusterNodes.filter(function(name) {
+                                        return name.toLowerCase() !== controller.localNode.toLowerCase()
+                                    })
+                                    Layout.fillWidth: true
+                                    enabled: controller.reverse && choices.length > 0
+                                    model: choices
+                                    currentIndex: choices.indexOf(controller.reverseNode)
+                                    displayText: currentIndex >= 0 ? currentText : qsTr("No other node in the cluster")
+                                    onActivated: function(index) { controller.reverseNode = choices[index] }
+                                }
+                                Label {
+                                    text: qsTr("to this computer")
+                                    opacity: controller.reverse ? 1 : 0.65
+                                }
+                            }
+                        }
+
                         Label {
                             Layout.fillWidth: true
                             visible: controller.currentPreset.length > 0
@@ -949,12 +1030,19 @@ Kirigami.ApplicationWindow {
                             readonly property var receiving: controller.clusterNodes.filter(function(name) {
                                 return !(controller.skipLocalNode && name.toLowerCase() === controller.localNode.toLowerCase())
                             })
-                            text: controller.localNode.length === 0
-                                ? qsTr("This computer (%1) is not in the cluster: all %2 node(s) receive copies.").arg(controller.hostName).arg(receiving.length)
-                                : (receiving.length < controller.clusterNodes.length
-                                   ? qsTr("This computer is %1 and already has the files: only the other %2 node(s) receive copies.").arg(controller.localNode).arg(receiving.length)
-                                   : qsTr("This computer is node %1.").arg(controller.localNode))
-                            color: Kirigami.Theme.positiveTextColor
+                            text: {
+                                if (controller.reverse) {
+                                    return controller.reverseNode.length > 0
+                                        ? qsTr("This computer (%1) receives the files and folders from %2.").arg(controller.localNode.length > 0 ? controller.localNode : controller.hostName).arg(controller.reverseNode)
+                                        : qsTr("The cluster has no node other than this computer to copy from.")
+                                }
+                                return controller.localNode.length === 0
+                                    ? qsTr("This computer (%1) is not in the cluster: all %2 node(s) receive copies.").arg(controller.hostName).arg(receiving.length)
+                                    : (receiving.length < controller.clusterNodes.length
+                                       ? qsTr("This computer is %1 and already has the files: only the other %2 node(s) receive copies.").arg(controller.localNode).arg(receiving.length)
+                                       : qsTr("This computer is node %1.").arg(controller.localNode))
+                            }
+                            color: controller.reverse && controller.reverseNode.length === 0 ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.positiveTextColor
                         }
 
                         RowLayout {
@@ -1002,7 +1090,7 @@ Kirigami.ApplicationWindow {
 
                 // ---- Step 3 ---------------------------------------------------------------
                 SectionPane {
-                    title: qsTr("3. Destinations")
+                    title: controller.reverse && !window.manifestMode ? qsTr("3. Where on the node") : qsTr("3. Destinations")
                     iconName: "folder-network"
                     trailingText: window.plannedCopies.length > 0 ? qsTr("%1 copy(ies) planned").arg(window.readyCopyCount) : ""
 
@@ -1033,12 +1121,14 @@ Kirigami.ApplicationWindow {
                             spacing: Kirigami.Units.smallSpacing
 
                             RadioButton {
-                                text: qsTr("Same path on every node, through the cluster's drive shares")
+                                text: controller.reverse ? qsTr("Same path on the node, through the cluster's drive shares")
+                                                         : qsTr("Same path on every node, through the cluster's drive shares")
                                 checked: controller.samePath
                                 onClicked: controller.samePath = true
                             }
                             RadioButton {
-                                text: qsTr("A fixed destination on every node")
+                                text: controller.reverse ? qsTr("A fixed folder on the node (the first destination of the default rule)")
+                                                         : qsTr("A fixed destination on every node")
                                 checked: !controller.samePath
                                 onClicked: controller.samePath = false
                             }
@@ -1052,7 +1142,9 @@ Kirigami.ApplicationWindow {
 
                                 Label {
                                     Layout.fillWidth: true
-                                    text: qsTr("Each drive of this computer maps to a share on every node, e.g. D: → \\\\{ip}\\d$, so D:\\Media\\Show is mirrored to D:\\Media\\Show on each node.")
+                                    text: controller.reverse
+                                        ? qsTr("Each drive of this computer maps to a share on every node, e.g. D: → \\\\{ip}\\d$, so D:\\Media\\Show on the node is mirrored to D:\\Media\\Show here.")
+                                        : qsTr("Each drive of this computer maps to a share on every node, e.g. D: → \\\\{ip}\\d$, so D:\\Media\\Show is mirrored to D:\\Media\\Show on each node.")
                                     wrapMode: Text.Wrap
                                     font.pixelSize: Kirigami.Theme.smallFont.pixelSize
                                     opacity: 0.65
@@ -1190,7 +1282,9 @@ Kirigami.ApplicationWindow {
                                     enabled: modelData.disabled || modelData.skipped.length === 0
                                     onToggled: controller.setPlannedCopyEnabled(modelData.key, checked)
                                     ToolTip.visible: hovered
-                                    ToolTip.text: checked ? qsTr("Copy to this destination; uncheck to skip it") : qsTr("Skipped; check to copy to this destination")
+                                    ToolTip.text: modelData.reverse
+                                        ? (checked ? qsTr("Copy from this node; uncheck to skip it") : qsTr("Skipped; check to copy from this node"))
+                                        : (checked ? qsTr("Copy to this destination; uncheck to skip it") : qsTr("Skipped; check to copy to this destination"))
                                 }
                                 Kirigami.Icon {
                                     source: modelData.skipped.length > 0 ? "dialog-cancel" : (modelData.mirror ? "folder-sync" : "edit-copy")
@@ -1199,14 +1293,16 @@ Kirigami.ApplicationWindow {
                                     color: Kirigami.Theme.textColor
                                 }
                                 Label {
-                                    text: modelData.node.length > 0
-                                        ? qsTr("%1 → %2").arg(window.manifestMode ? modelData.identifier : modelData.jobName).arg(modelData.node)
-                                        : (window.manifestMode ? modelData.identifier : modelData.jobName)
+                                    readonly property string name: window.manifestMode ? modelData.identifier : modelData.jobName
+                                    text: modelData.node.length === 0 ? name
+                                        : (modelData.reverse ? qsTr("%1 ← %2").arg(name).arg(modelData.node) : qsTr("%1 → %2").arg(name).arg(modelData.node))
                                     font.bold: true
                                 }
                                 Label {
                                     Layout.fillWidth: true
-                                    text: modelData.skipped.length > 0 ? qsTr("skipped: %1").arg(modelData.skipped) : modelData.destination
+                                    // In reverse, where on the node it comes from.
+                                    text: modelData.skipped.length > 0 ? qsTr("skipped: %1").arg(modelData.skipped)
+                                        : (modelData.reverse ? qsTr("from %1").arg(modelData.source) : modelData.destination)
                                     color: modelData.skipped.length > 0 && !modelData.local && !modelData.disabled
                                         ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
                                     elide: Text.ElideMiddle
@@ -1352,7 +1448,8 @@ Kirigami.ApplicationWindow {
                                     opacity: modelData.state === "present" ? 1 : 0
                                     enabled: modelData.state === "present" && !controller.running
                                     onClicked: window.confirmDelete([ modelData ], false)
-                                    ToolTip.text: modelData.source ? qsTr("Delete the source on this computer") : qsTr("Delete on %1").arg(modelData.node || qsTr("the destination"))
+                                    ToolTip.text: modelData.copySource ? qsTr("Delete the source on %1").arg(window.targetWhere(modelData))
+                                                                       : qsTr("Delete on %1").arg(window.targetWhere(modelData))
                                     ToolTip.visible: hovered
                                 }
                             }

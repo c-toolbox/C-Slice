@@ -44,6 +44,9 @@ class RobocopyRunner;
 // cluster. When this computer is one of the cluster's nodes, it is skipped. Folders are always
 // mirrored (/MIR), so only changed files are copied and removed files are removed.
 //
+// Reverse: an opened file or folder is instead copied (a folder mirrored) from the same path on
+// one node of the cluster (reverseNode) to this computer. Manifests are only copied to nodes.
+//
 // Before copying, checkTargets() checks that every node can be reached and what is already at
 // each planned destination (and, for opened files and folders, the source on this computer);
 // deleteTargets() deletes what was found, on the nodes and on this computer at the same time.
@@ -89,6 +92,12 @@ class COpyController : public QObject {
     // Files and folders go to the same path on every node, through the cluster's drive shares
     // (e.g. D: -> \{ip}\d$), or else to the default rule's destinations.
     Q_PROPERTY(bool samePath READ samePath WRITE setSamePath NOTIFY samePathChanged)
+    // Files and folders are copied from reverseNode to this computer instead of from this
+    // computer to every node. Not saved: C-Opy always starts copying to the nodes.
+    Q_PROPERTY(bool reverse READ reverse WRITE setReverse NOTIFY reverseChanged)
+    // The node a reverse copy comes from: the chosen node while it is in the cluster, else the
+    // first node of the cluster that is not this computer. Empty when there is none.
+    Q_PROPERTY(QString reverseNode READ reverseNode WRITE setReverseNode NOTIFY reverseNodeChanged)
     // Each entry: { drive: "D:", share: "\{ip}\d$" }, for the current cluster.
     Q_PROPERTY(QVariantList driveShares READ driveShares NOTIFY destinationsChanged)
     // Drives of the ready files and folders that the current cluster has no share for.
@@ -130,6 +139,7 @@ class COpyController : public QObject {
     // Most recent first. Each: { name, time (ISO 8601), timeText, cluster, samePath, sources:
     // [{ kind: "file", "folder" or "manifest", path }] }. Every Start copy that queues tasks adds
     // its sources (or moves an equal entry to the top). Kept in recent-copies.json.
+    // Reverse copies also have reverse: true and node (the node they came from).
     Q_PROPERTY(QVariantList recentCopies READ recentCopies NOTIFY recentCopiesChanged)
 
 public:
@@ -202,6 +212,10 @@ public:
 
     bool samePath() const;
     void setSamePath(bool samePath);
+    bool reverse() const;
+    void setReverse(bool reverse);
+    QString reverseNode() const;
+    void setReverseNode(const QString &name);
     QVariantList driveShares() const;
     QStringList unsharedDrives() const;
 
@@ -258,7 +272,10 @@ public:
     Q_INVOKABLE void clearSources();
     // Low-level additions used to assemble a selection without replacing its other sources.
     Q_INVOKABLE bool loadManifest(const QString &pathOrUrl);
-    // Adds a file or folder that is copied to every node of the cluster.
+    // Adds a file or folder that is copied to every node of the cluster. In reverse, the path on
+    // this computer that receives the copy: it need not exist yet when the reverse node has it,
+    // and a path on a node's drive share (\\<ip>\d$\Show) stands for the same path here (D:\Show)
+    // and makes that node the reverse node.
     Q_INVOKABLE bool addSource(const QString &pathOrUrl);
     Q_INVOKABLE void removeManifest(int index);
     // Turns a planned copy (by its "key" in plannedCopies) off or on again; a disabled copy is
@@ -341,6 +358,8 @@ Q_SIGNALS:
     void sourceModeChanged();
     void plannedCopiesChanged();
     void samePathChanged();
+    void reverseChanged();
+    void reverseNodeChanged();
     void maxParallelChanged();
     void autoStartChanged();
     void tasksChanged();
@@ -419,6 +438,8 @@ private:
         QString skipped;
         bool local = false;
         bool disabled = false;
+        // From the node (source) to this computer (destination).
+        bool reverse = false;
     };
 
     struct RobocopyProfile {
@@ -435,6 +456,9 @@ private:
         int manifestId = 0;
         // The opened file or folder on this computer.
         bool source = false;
+        // Checked for a reverse copy: the opened file or folder is the destination, and the
+        // targets on the node are the sources.
+        bool reverse = false;
         QString jobName;
         QString identifier;
         QString node;
@@ -477,6 +501,12 @@ private:
         bool skipHidden = false;
         // Only for folders (mirror); an opened single file is always copied.
         bool skipSourceControl = false;
+        // The source is on a node: it is listed on a worker thread, as the task's account,
+        // before robocopy starts (scanning), so a slow node does not hold up the window.
+        bool remoteSource = false;
+        bool scanning = false;
+        // Tells a listing that is still wanted from one of a stopped or retried run.
+        int scanAttempt = 0;
         QString profileName;
         QString profileArguments;
         TaskStatus status = TaskStatus::Pending;
@@ -517,7 +547,9 @@ private:
 
     static QList<Preset> presetsFromJson(const QJsonObject &root);
     // indexFiles: also keep every file's path and position, for the time-left estimate.
-    static QSharedPointer<const SourceScan> scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool skipSourceControl, bool indexFiles);
+    // cancel: stops early when set (for listings on worker threads).
+    static QSharedPointer<const SourceScan> scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden,
+        bool skipSourceControl, bool indexFiles, const std::atomic_bool *cancel = nullptr);
     static QList<RobocopyProfile> builtInRobocopyProfiles();
 
     void loadSettings();
@@ -540,6 +572,20 @@ private:
     static QStringList presetClusterNodes(const NodeMap &nodes);
     QList<PlannedCopy> planCopies() const;
     static QString plannedCopyKey(const PlannedCopy &copy);
+    // Where an opened file or folder (output) is on the node: below the share of its drive
+    // (samePath), else at target, a default rule destination. For a file, the folder it is in.
+    // Empty, with *error set, when a token cannot be resolved.
+    QString nodePath(const ManifestOutput &output, const QString &jobName, const QString &node, const QString &target,
+        bool usesSamePath, QString *error) const;
+    // The folder a reverse copy of output reads on the node: nodePath() through the drive share
+    // or the first default rule destination. Empty, with *error set, when there is none.
+    QString reverseSourceFolder(const ManifestOutput &output, const QString &jobName, const QString &node, QString *error) const;
+    // A path below the drive share of a cluster node that is not this computer, as the same path
+    // on this computer (\\10.0.0.5\d$\Show -> D:/Show); *node is that node. Empty when the path
+    // is on no share.
+    QString localPathFromNodeShare(const QString &path, QString *node) const;
+    // The host of a \\host\share path is the name or address of a node of the cluster.
+    bool isOnClusterNode(const QString &path) const;
     // Applies the current library cluster's file again when it changed and the working mapping
     // was not edited since the cluster was applied.
     void syncCurrentLibraryPreset();
@@ -572,6 +618,9 @@ private:
     CopyTask *taskById(int id);
     void pumpQueue();
     void startTask(CopyTask &task);
+    // Starts robocopy for a task whose source has been listed.
+    void launchTask(CopyTask &task);
+    void finishScan(int taskId, int attempt, const QSharedPointer<const SourceScan> &scan, const QString &error);
     void handleTaskOutput(int taskId, const QString &text);
     void finishTask(int taskId, int exitCode, const QString &failure = QString());
     // Marks sources without pending or running tasks as ready again.
@@ -602,6 +651,9 @@ private:
         QList<RecentSource> sources;
         QString cluster;
         bool samePath = true;
+        // From node to this computer.
+        bool reverse = false;
+        QString node;
     };
     QString recentCopiesFilePath() const;
     // Adds the sources of the given manifests, with the current cluster, as the most recent copy.
@@ -629,6 +681,9 @@ private:
     QString m_appliedSignature;
     QString m_sourceMode;
     QString m_detectedLocalNode;
+    bool m_reverse = false;
+    // As chosen; reverseNode() falls back when it is not in the cluster.
+    QString m_reverseNode;
     int m_maxParallel = 4;
     bool m_autoStart = false;
     bool m_running = false;
@@ -649,6 +704,8 @@ private:
     int m_nextTargetId = 0;
     // Set when the controller goes away, so running checks and deletes stop early.
     std::shared_ptr<std::atomic_bool> m_targetsCancelled = std::make_shared<std::atomic_bool>(false);
+    // Set when the controller goes away, so listings of sources on nodes stop early.
+    std::shared_ptr<std::atomic_bool> m_scansCancelled = std::make_shared<std::atomic_bool>(false);
     // Checks and deletes wait for the network, so they get threads of their own.
     QThreadPool m_targetPool;
 };

@@ -538,7 +538,8 @@ QRegularExpression namePatterns(const QStringList &patterns)
 
 } // namespace
 
-QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden, bool skipSourceControl, bool indexFiles)
+QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden,
+    bool skipSourceControl, bool indexFiles, const std::atomic_bool *cancel)
 {
     auto scan = QSharedPointer<SourceScan>::create();
     // Robocopy's /XD and /XF match names at any depth, but never the source folder itself.
@@ -546,10 +547,10 @@ QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(cons
     static const QRegularExpression excludedFiles = namePatterns(sourceControlFiles());
     // Same order as robocopy, so a listed file marks every file before it as passed.
     QStringList folders { source };
-    while (!folders.isEmpty()) {
+    while (!folders.isEmpty() && !(cancel && *cancel)) {
         const QString folder = folders.takeLast();
         QDirIterator files(folder, { pattern }, QDir::Files | QDir::Hidden | QDir::System | QDir::NoSymLinks);
-        while (files.hasNext()) {
+        while (files.hasNext() && !(cancel && *cancel)) {
             const QFileInfo info = files.nextFileInfo();
             bool excluded = info.isJunction() || (skipSourceControl && excludedFiles.match(info.fileName()).hasMatch());
             if (skipHidden) {
@@ -605,6 +606,10 @@ COpyController::COpyController(QObject *parent)
         connect(this, signal, this, &COpyController::plannedCopiesChanged);
     }
     connect(this, &COpyController::samePathChanged, this, &COpyController::plannedCopiesChanged);
+    connect(this, &COpyController::reverseChanged, this, &COpyController::plannedCopiesChanged);
+    // reverseNode() falls back to a node of the current cluster.
+    connect(this, &COpyController::destinationsChanged, this, &COpyController::reverseNodeChanged);
+    connect(this, &COpyController::localNodeChanged, this, &COpyController::reverseNodeChanged);
     // targetsStale() compares the checked targets with the plan.
     connect(this, &COpyController::plannedCopiesChanged, this, &COpyController::targetsChanged);
     m_targetPool.setMaxThreadCount(16);
@@ -633,8 +638,9 @@ COpyController::COpyController(QObject *parent)
 
 COpyController::~COpyController()
 {
-    // Checks and deletes post their results to this object; let them end first.
+    // Checks, deletes and listings post their results to this object; let them end first.
     m_targetsCancelled->store(true);
+    m_scansCancelled->store(true);
     m_targetPool.waitForDone();
     for (CopyTask &task : m_tasks) {
         if (task.process) {
@@ -1129,6 +1135,59 @@ void COpyController::setSamePath(bool samePath)
     Q_EMIT samePathChanged();
 }
 
+bool COpyController::reverse() const
+{
+    return m_reverse;
+}
+
+void COpyController::setReverse(bool reverse)
+{
+    if (reverse == m_reverse) {
+        return;
+    }
+    m_reverse = reverse;
+    if (reverse) {
+        const QString node = reverseNode();
+        appendLog(node.isEmpty() ? QStringLiteral("Reverse: files and folders are copied from a node of the cluster to this computer; choose a cluster with another node first.")
+                                 : QStringLiteral("Reverse: files and folders are copied from node '%1' to this computer.").arg(node));
+    } else {
+        appendLog(QStringLiteral("Files and folders are copied from this computer to the nodes of the cluster."));
+    }
+    Q_EMIT reverseChanged();
+}
+
+QString COpyController::reverseNode() const
+{
+    const QStringList nodes = clusterNodes();
+    for (const QString &node : nodes) {
+        if (node.compare(m_reverseNode, Qt::CaseInsensitive) == 0) {
+            return node;
+        }
+    }
+    for (const QString &node : nodes) {
+        if (!isLocalNode(node)) {
+            return node;
+        }
+    }
+    return QString();
+}
+
+void COpyController::setReverseNode(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed == m_reverseNode) {
+        return;
+    }
+    const QString before = reverseNode();
+    m_reverseNode = trimmed;
+    if (reverseNode() != before) {
+        Q_EMIT reverseNodeChanged();
+        if (m_reverse) {
+            Q_EMIT plannedCopiesChanged();
+        }
+    }
+}
+
 QVariantList COpyController::driveShares() const
 {
     QVariantList result;
@@ -1180,7 +1239,9 @@ QVariantList COpyController::plannedCopies() const
             { QStringLiteral("jobName"), copy.jobName },
             { QStringLiteral("identifier"), copy.identifier },
             { QStringLiteral("node"), copy.node },
+            { QStringLiteral("source"), QDir::toNativeSeparators(copy.source) },
             { QStringLiteral("destination"), QDir::toNativeSeparators(copy.destination) },
+            { QStringLiteral("reverse"), copy.reverse },
             { QStringLiteral("accountName"), copy.accountName },
             { QStringLiteral("profileName"), copy.profileName },
             { QStringLiteral("mirror"), copy.mirror },
@@ -1468,18 +1529,78 @@ void COpyController::clearSources()
 
 bool COpyController::addSource(const QString &pathOrUrl)
 {
-    const QFileInfo info(localPathFromInput(pathOrUrl));
-    const QString path = QDir::cleanPath(info.absoluteFilePath());
-    if (!info.exists()) {
+    QFileInfo info(localPathFromInput(pathOrUrl));
+    QString path = QDir::cleanPath(info.absoluteFilePath());
+    // In reverse, whether the path is a folder or a file, from this computer or else the node.
+    bool isFolder = info.isDir();
+    if (m_reverse) {
+        QString shareNode;
+        const QString local = localPathFromNodeShare(path, &shareNode);
+        if (!local.isEmpty()) {
+            // Opened on the node's share: the copy goes to the same path here.
+            if (QFileInfo(local).isRoot()) {
+                appendLog(QStringLiteral("%1 is the root of a drive share; open a folder on it instead.").arg(QDir::toNativeSeparators(path)));
+                return false;
+            }
+            bool remoteExists = false;
+            QString error;
+            COpyTargets::runAs(accountForNode(shareNode), [&]() {
+                const QFileInfo remote(path);
+                remoteExists = remote.exists();
+                isFolder = remote.isDir();
+            }, &error);
+            if (!remoteExists) {
+                appendLog(QStringLiteral("%1 does not exist on node '%2'%3.")
+                        .arg(QDir::toNativeSeparators(path), shareNode, error.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error)));
+                return false;
+            }
+            appendLog(QStringLiteral("%1 is on node '%2'; it is copied to %3 on this computer.")
+                    .arg(QDir::toNativeSeparators(path), shareNode, QDir::toNativeSeparators(local)));
+            setReverseNode(shareNode);
+            info = QFileInfo(local);
+            path = QDir::cleanPath(info.absoluteFilePath());
+        } else if (isOnClusterNode(path)) {
+            appendLog(QStringLiteral("%1 is on a node but not below one of the cluster's drive shares, so there is no path on this computer to copy it to. "
+                                     "Open it on this computer instead, or through the node's drive share (e.g. \\\\<ip>\\d$\\…).")
+                    .arg(QDir::toNativeSeparators(path)));
+            return false;
+        } else if (!info.exists()) {
+            // Not here yet: look at the node to tell a folder from a file.
+            const QString node = reverseNode();
+            const QString account = accountForNode(node);
+            QString error;
+            ManifestOutput asFolder { info.fileName(), path, QStringLiteral("*") };
+            ManifestOutput asFile { info.fileName(), QDir::cleanPath(info.absolutePath()), info.fileName() };
+            const QString remoteFolder = node.isEmpty() ? QString() : reverseSourceFolder(asFolder, info.fileName(), node, &error);
+            const QString remoteFileFolder = node.isEmpty() ? QString() : reverseSourceFolder(asFile, info.fileName(), node, &error);
+            bool remoteIsFolder = false;
+            bool remoteIsFile = false;
+            if (!remoteFolder.isEmpty() || !remoteFileFolder.isEmpty()) {
+                COpyTargets::runAs(account, [&]() {
+                    remoteIsFolder = !remoteFolder.isEmpty() && QFileInfo(remoteFolder).isDir();
+                    remoteIsFile = !remoteIsFolder && !remoteFileFolder.isEmpty()
+                        && QFileInfo(QDir(remoteFileFolder).filePath(info.fileName())).isFile();
+                }, &error);
+            }
+            if (!remoteIsFolder && !remoteIsFile) {
+                appendLog(node.isEmpty() ? QStringLiteral("%1 does not exist, and the cluster has no other node to copy it from.").arg(QDir::toNativeSeparators(path))
+                                         : QStringLiteral("%1 exists neither on this computer nor on node '%2'%3.")
+                                               .arg(QDir::toNativeSeparators(path), node, error.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(error)));
+                return false;
+            }
+            isFolder = remoteIsFolder;
+        }
+    } else if (!info.exists()) {
         appendLog(QStringLiteral("%1 does not exist.").arg(QDir::toNativeSeparators(path)));
         return false;
     }
-    if (info.isDir() && info.isRoot()) {
+    if (isFolder && info.isRoot()) {
         appendLog(QStringLiteral("%1 is a drive root; open a folder on it instead.").arg(QDir::toNativeSeparators(path)));
         return false;
     }
     for (const Manifest &existing : std::as_const(m_manifests)) {
-        if (!existing.queued && existing.kind != SourceKind::Manifest && QFileInfo(existing.path) == info) {
+        if (!existing.queued && existing.kind != SourceKind::Manifest
+            && (QFileInfo(existing.path) == info || comparisonPath(existing.path) == comparisonPath(path))) {
             appendLog(QStringLiteral("%1 is already added.").arg(QDir::toNativeSeparators(path)));
             return true;
         }
@@ -1487,19 +1608,24 @@ bool COpyController::addSource(const QString &pathOrUrl)
 
     Manifest source;
     source.id = ++m_nextManifestId;
-    source.kind = info.isDir() ? SourceKind::Folder : SourceKind::File;
+    source.kind = isFolder ? SourceKind::Folder : SourceKind::File;
     source.path = path;
     source.jobName = info.fileName();
     ManifestOutput output;
     output.identifier = info.fileName();
-    output.sourceDirectory = info.isDir() ? path : QDir::cleanPath(info.absolutePath());
-    output.filePattern = info.isDir() ? QStringLiteral("*") : info.fileName();
+    output.sourceDirectory = isFolder ? path : QDir::cleanPath(info.absolutePath());
+    output.filePattern = isFolder ? QStringLiteral("*") : info.fileName();
     source.outputs << output;
 
     m_manifests << source;
-    appendLog(QStringLiteral("Added %1 %2; it is copied to every node of the cluster.")
-        .arg(info.isDir() ? QStringLiteral("folder") : QStringLiteral("file"), QDir::toNativeSeparators(path)));
-    setSourceMode(info.isDir() ? QStringLiteral("folder") : QStringLiteral("file"));
+    if (m_reverse) {
+        appendLog(QStringLiteral("Added %1 %2; it is copied from node '%3' to this computer.")
+                .arg(isFolder ? QStringLiteral("folder") : QStringLiteral("file"), QDir::toNativeSeparators(path), reverseNode()));
+    } else {
+        appendLog(QStringLiteral("Added %1 %2; it is copied to every node of the cluster.")
+                .arg(isFolder ? QStringLiteral("folder") : QStringLiteral("file"), QDir::toNativeSeparators(path)));
+    }
+    setSourceMode(isFolder ? QStringLiteral("folder") : QStringLiteral("file"));
     Q_EMIT manifestsChanged();
 
     if (m_autoStart) {
@@ -2034,20 +2160,18 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
         if (manifest.kind != SourceKind::Manifest) {
             // A file or folder goes to every node of the cluster: to the same path through the
             // share of its drive (D:\Media\Show -> \\{ip}\d$\Media\Show), or else to the default
-            // rule's destinations.
+            // rule's destinations. In reverse it comes from there on one node instead.
             const ManifestOutput &output = manifest.outputs.constFirst();
             const bool singleFile = manifest.kind == SourceKind::File;
             const bool usesSamePath = samePath();
             const QString drive = normalizedDrive(output.sourceDirectory);
-            // The source folder below the drive root, e.g. "Media\Show"; appended after the
-            // share is expanded, so braces in folder names are never read as tokens.
-            const QString relativePath = QDir::toNativeSeparators(output.sourceDirectory).mid(3);
             const QStringList targets = usesSamePath ? QStringList { m_driveShares.value(drive) }
                                                      : nonEmptyEntries(m_destinations.value(kDefaultIdentifier));
-            const QStringList nodes = clusterNodes();
+            const QStringList nodes = m_reverse ? (reverseNode().isEmpty() ? QStringList() : QStringList { reverseNode() }) : clusterNodes();
             QString problem;
             if (nodes.isEmpty()) {
-                problem = QStringLiteral("no cluster with nodes is selected");
+                problem = m_reverse && !clusterNodes().isEmpty() ? QStringLiteral("the cluster has no other node to copy from")
+                                                                 : QStringLiteral("no cluster with nodes is selected");
             } else if (usesSamePath && drive.isEmpty()) {
                 problem = QStringLiteral("not on a drive letter, so there is no same path on the nodes");
             } else if (usesSamePath && targets.constFirst().isEmpty()) {
@@ -2062,25 +2186,32 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
                 plan << copy;
                 continue;
             }
-            const QString folderName = QFileInfo(output.sourceDirectory).fileName();
             for (const QString &node : nodes) {
-                for (const QString &target : targets) {
+                for (qsizetype targetIndex = 0; targetIndex < targets.size(); ++targetIndex) {
+                    const QString &target = targets.at(targetIndex);
                     PlannedCopy copy = entry(output);
                     copy.node = node;
                     copy.accountName = accountForNode(node);
-                    if (skipLocal && isLocalNode(node)) {
+                    copy.reverse = m_reverse;
+                    if (m_reverse && isLocalNode(node)) {
+                        // Copying from this computer to itself.
+                        copy.skipped = QStringLiteral("this computer; choose another node to copy from");
+                        copy.local = true;
+                    } else if (!m_reverse && skipLocal && isLocalNode(node)) {
                         copy.skipped = QStringLiteral("this computer");
                         copy.local = true;
+                    } else if (m_reverse && targetIndex > 0) {
+                        // Mirroring several folders into one would leave only the last.
+                        copy.skipped = QStringLiteral("only the first destination is copied back to this computer");
                     } else {
                         QString error;
-                        copy.destination = expandDestination(target, folderName, manifest.jobName, output.identifier, node, nullptr, &error);
+                        const QString onNode = nodePath(output, manifest.jobName, node, target, usesSamePath, &error);
                         copy.skipped = error;
-                        if (usesSamePath && error.isEmpty() && !relativePath.isEmpty()) {
-                            copy.destination = QDir::toNativeSeparators(copy.destination);
-                            while (copy.destination.endsWith(QLatin1Char('\\'))) {
-                                copy.destination.chop(1);
-                            }
-                            copy.destination += QLatin1Char('\\') + relativePath;
+                        if (m_reverse) {
+                            copy.source = onNode;
+                            copy.destination = output.sourceDirectory;
+                        } else {
+                            copy.destination = onNode;
                         }
                     }
                     finish(copy, singleFile);
@@ -2093,6 +2224,13 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
         const QString folderName = QFileInfo(manifest.path).absoluteDir().dirName();
         for (const ManifestOutput &output : manifest.outputs) {
             const bool singleFile = !output.filePattern.contains(QLatin1Char('*')) && !output.filePattern.contains(QLatin1Char('?'));
+            if (m_reverse) {
+                PlannedCopy copy = entry(output);
+                copy.skipped = QStringLiteral("manifest outputs are only copied to the nodes; turn off reverse to copy them");
+                finish(copy, singleFile);
+                plan << copy;
+                continue;
+            }
             QStringList targets = nonEmptyEntries(m_destinations.value(output.identifier));
             if (targets.isEmpty()) {
                 targets = nonEmptyEntries(m_destinations.value(kManifestIdentifier));
@@ -2162,6 +2300,92 @@ QString COpyController::plannedCopyKey(const PlannedCopy &copy)
         .join(QLatin1Char('\n'));
 }
 
+QString COpyController::nodePath(const ManifestOutput &output, const QString &jobName, const QString &node, const QString &target,
+    bool usesSamePath, QString *error) const
+{
+    // {folder} is the folder itself for a folder, and the folder it is in for a file.
+    const QString folderName = QFileInfo(output.sourceDirectory).fileName();
+    QString result = expandDestination(target, folderName, jobName, output.identifier, node, nullptr, error);
+    // The folder below the drive root, e.g. "Media\Show"; appended after the share is expanded,
+    // so braces in folder names are never read as tokens.
+    const QString relativePath = QDir::toNativeSeparators(output.sourceDirectory).mid(3);
+    if (usesSamePath && error->isEmpty() && !relativePath.isEmpty()) {
+        result = QDir::toNativeSeparators(result);
+        while (result.endsWith(QLatin1Char('\\'))) {
+            result.chop(1);
+        }
+        result += QLatin1Char('\\') + relativePath;
+    }
+    return result;
+}
+
+QString COpyController::reverseSourceFolder(const ManifestOutput &output, const QString &jobName, const QString &node, QString *error) const
+{
+    const bool usesSamePath = samePath();
+    QString target;
+    if (usesSamePath) {
+        const QString drive = normalizedDrive(output.sourceDirectory);
+        if (drive.isEmpty()) {
+            *error = QStringLiteral("not on a drive letter, so there is no same path on the nodes");
+            return QString();
+        }
+        target = m_driveShares.value(drive);
+        if (target.isEmpty()) {
+            *error = QStringLiteral("drive %1 has no share in this cluster").arg(drive);
+            return QString();
+        }
+    } else {
+        const QStringList targets = nonEmptyEntries(m_destinations.value(kDefaultIdentifier));
+        if (targets.isEmpty()) {
+            *error = QStringLiteral("the cluster has no default destination");
+            return QString();
+        }
+        target = targets.constFirst();
+    }
+    return nodePath(output, jobName, node, target, usesSamePath, error);
+}
+
+QString COpyController::localPathFromNodeShare(const QString &path, QString *node) const
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    for (const QString &name : clusterNodes()) {
+        if (isLocalNode(name)) {
+            continue;
+        }
+        for (auto it = m_driveShares.cbegin(); it != m_driveShares.cend(); ++it) {
+            QString error;
+            const QString share = QDir::cleanPath(QDir::fromNativeSeparators(expandDestination(it.value(), QString(), QString(), QString(), name, nullptr, &error)));
+            if (!error.isEmpty() || share.isEmpty() || share == QStringLiteral(".")) {
+                continue;
+            }
+            const bool below = clean.compare(share, Qt::CaseInsensitive) == 0
+                || clean.startsWith(share.endsWith(QLatin1Char('/')) ? share : share + QLatin1Char('/'), Qt::CaseInsensitive);
+            if (below) {
+                *node = name;
+                const QString relative = clean.mid(share.size()).remove(QRegularExpression(QStringLiteral("^/+")));
+                return QDir::cleanPath(it.key() + QLatin1Char('/') + relative);
+            }
+        }
+    }
+    return QString();
+}
+
+bool COpyController::isOnClusterNode(const QString &path) const
+{
+    const QString clean = QDir::fromNativeSeparators(path);
+    if (!clean.startsWith(QStringLiteral("//"))) {
+        return false;
+    }
+    const QString host = clean.mid(2).section(QLatin1Char('/'), 0, 0);
+    for (const QString &name : clusterNodes()) {
+        const Node *node = findNode(name);
+        if (host.compare(name, Qt::CaseInsensitive) == 0 || (node && host.compare(node->ipAddress, Qt::CaseInsensitive) == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void COpyController::startCopy()
 {
     if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
@@ -2191,6 +2415,7 @@ void COpyController::startCopy()
         task.mirror = copy.mirror;
         task.skipHidden = skipHiddenFiles();
         task.skipSourceControl = copy.mirror && skipSourceControl();
+        task.remoteSource = copy.reverse;
         task.profileName = copy.profileName;
         task.profileArguments = findRobocopyProfile(copy.profileName)->arguments;
         task.multithreaded = usesMultithreading(profileArguments(task.profileArguments));
@@ -2236,6 +2461,8 @@ QVariantList COpyController::recentCopies() const
             { QStringLiteral("timeText"), QLocale().toString(recent.time.toLocalTime(), QLocale::ShortFormat) },
             { QStringLiteral("cluster"), recent.cluster },
             { QStringLiteral("samePath"), recent.samePath },
+            { QStringLiteral("reverse"), recent.reverse },
+            { QStringLiteral("node"), recent.node },
             { QStringLiteral("sources"), sources },
         };
     }
@@ -2249,6 +2476,7 @@ void COpyController::recordRecentCopy(const QSet<int> &manifestIds)
     recent.cluster = m_currentPreset;
     recent.samePath = samePath();
     QStringList names;
+    bool hasFilesOrFolders = false;
     for (const Manifest &manifest : std::as_const(m_manifests)) {
         if (!manifestIds.contains(manifest.id)) {
             continue;
@@ -2258,16 +2486,24 @@ void COpyController::recordRecentCopy(const QSet<int> &manifestIds)
                                                                    : QStringLiteral("file");
         recent.sources << RecentSource { kind, QDir::cleanPath(manifest.path) };
         names << manifest.jobName;
+        hasFilesOrFolders |= manifest.kind != SourceKind::Manifest;
     }
     if (recent.sources.isEmpty()) {
         return;
     }
+    // Only files and folders are copied in reverse.
+    recent.reverse = m_reverse && hasFilesOrFolders;
+    if (recent.reverse) {
+        recent.node = reverseNode();
+    }
     recent.name = names.size() <= 3 ? names.join(QStringLiteral(", "))
                                     : QStringLiteral("%1 and %2 more").arg(names.mid(0, 2).join(QStringLiteral(", "))).arg(names.size() - 2);
 
-    // Copying the same sources to the same cluster again moves the entry to the top.
+    // Copying the same sources in the same direction with the same cluster again moves the
+    // entry to the top.
     m_recentCopies.removeIf([&recent](const RecentCopy &existing) {
-        return existing.sources == recent.sources && existing.cluster == recent.cluster;
+        return existing.sources == recent.sources && existing.cluster == recent.cluster && existing.reverse == recent.reverse
+            && existing.node.compare(recent.node, Qt::CaseInsensitive) == 0;
     });
     m_recentCopies.prepend(recent);
     while (m_recentCopies.size() > kMaxRecentCopies) {
@@ -2299,6 +2535,8 @@ void COpyController::loadRecentCopies()
         recent.name = json.value(QStringLiteral("name")).toString();
         recent.cluster = json.value(QStringLiteral("cluster")).toString();
         recent.samePath = json.value(QStringLiteral("samePath")).toBool(true);
+        recent.reverse = json.value(QStringLiteral("reverse")).toBool(false);
+        recent.node = json.value(QStringLiteral("node")).toString();
         const QJsonArray sources = json.value(QStringLiteral("sources")).toArray();
         for (const QJsonValue &sourceValue : sources) {
             const QJsonObject source = sourceValue.toObject();
@@ -2325,13 +2563,19 @@ void COpyController::saveRecentCopies() const
         for (const RecentSource &source : recent.sources) {
             sources.append(QJsonObject { { QStringLiteral("kind"), source.kind }, { QStringLiteral("path"), source.path } });
         }
-        copies.append(QJsonObject {
+        QJsonObject json {
             { QStringLiteral("time"), recent.time.toUTC().toString(Qt::ISODate) },
             { QStringLiteral("name"), recent.name },
             { QStringLiteral("cluster"), recent.cluster },
             { QStringLiteral("samePath"), recent.samePath },
             { QStringLiteral("sources"), sources },
-        });
+        };
+        // Left out for copies to the nodes, so the file stays as C-Opy 1.1 wrote it.
+        if (recent.reverse) {
+            json.insert(QStringLiteral("reverse"), true);
+            json.insert(QStringLiteral("node"), recent.node);
+        }
+        copies.append(json);
     }
     const QString path = recentCopiesFilePath();
     QDir().mkpath(QFileInfo(path).absolutePath());
@@ -2375,6 +2619,16 @@ bool COpyController::loadRecentCopy(int index)
         }
     }
     setSamePath(recent.samePath);
+    // The direction too, before the sources: in reverse they are resolved on the node.
+    if (recent.reverse) {
+        setReverseNode(recent.node);
+        if (reverseNode().compare(recent.node, Qt::CaseInsensitive) != 0) {
+            // Mirroring from another node would make this computer match that node instead.
+            appendLog(QStringLiteral("Node '%1' of the recent copy is not in the current cluster; choose its cluster to copy from it again.").arg(recent.node));
+            return false;
+        }
+    }
+    setReverse(recent.reverse);
 
     clearSources();
     int opened = 0;
@@ -2433,6 +2687,8 @@ void COpyController::stopCopy()
             if (task.process) {
                 task.process->kill();
             }
+            // A listing still running on a node is ignored when it ends.
+            task.scanning = false;
             ++stopped;
         }
     }
@@ -2499,7 +2755,11 @@ QVariantList COpyController::targets() const
         }
         result << QVariantMap {
             { QStringLiteral("id"), target.id },
+            // On this computer: the opened file or folder.
             { QStringLiteral("source"), target.source },
+            // What a copy reads rather than writes: the opened file or folder, or in reverse
+            // what is on the node.
+            { QStringLiteral("copySource"), target.source != target.reverse },
             { QStringLiteral("jobName"), target.jobName },
             { QStringLiteral("identifier"), target.identifier },
             { QStringLiteral("node"), target.node },
@@ -2604,6 +2864,7 @@ void COpyController::checkTargets()
         CheckedTarget target;
         target.manifestId = manifest.id;
         target.source = true;
+        target.reverse = m_reverse;
         target.jobName = manifest.jobName;
         target.identifier = manifest.outputs.constFirst().identifier;
         target.target = sourceTarget(manifest);
@@ -2615,6 +2876,7 @@ void COpyController::checkTargets()
         }
         CheckedTarget target;
         target.manifestId = copy.manifestId;
+        target.reverse = copy.reverse;
         target.jobName = copy.jobName;
         target.identifier = copy.identifier;
         target.node = copy.node;
@@ -2668,8 +2930,10 @@ void COpyController::deleteTargets(const QVariantList &ids)
 
 COpyTargets::Target COpyController::copyTarget(const PlannedCopy &copy)
 {
+    // What the copy has on the node: its destination, or its source in reverse. The other side
+    // is the opened file or folder on this computer, see sourceTarget().
     COpyTargets::Target target;
-    target.folder = copy.destination;
+    target.folder = copy.reverse ? copy.source : copy.destination;
     target.accountName = copy.accountName;
     const bool wildcard = copy.filePattern.contains(QLatin1Char('*')) || copy.filePattern.contains(QLatin1Char('?'));
     if (!copy.mirror || !wildcard) {
@@ -2767,7 +3031,8 @@ void COpyController::finishTargetJob(int targetId, bool removed, const COpyTarge
         } else if (wasPresent && !inspection.exists) {
             target.message = QStringLiteral("Deleted.");
             appendLog(QStringLiteral("Deleted %1 on %2.").arg(path, where));
-            sourceDeleted = target.source;
+            // In reverse the opened file or folder only receives the copy, so it stays listed.
+            sourceDeleted = target.source && !target.reverse;
         }
     } else if (!inspection.reachable) {
         appendLog(QStringLiteral("Cannot reach %1 on %2: %3").arg(path, where, inspection.error));
@@ -3390,7 +3655,7 @@ COpyController::CopyTask *COpyController::taskById(int id)
 void COpyController::pumpQueue()
 {
     int runningCount = static_cast<int>(std::count_if(m_tasks.cbegin(), m_tasks.cend(), [](const CopyTask &task) {
-        return task.process != nullptr;
+        return task.process != nullptr || task.scanning;
     }));
     for (int i = 0; i < m_tasks.size() && runningCount < m_maxParallel; ++i) {
         if (m_tasks[i].status == TaskStatus::Pending) {
@@ -3403,8 +3668,8 @@ void COpyController::pumpQueue()
 
 void COpyController::startTask(CopyTask &task)
 {
-    const int taskId = task.id;
     task.status = TaskStatus::Running;
+    task.message.clear();
     // Mirroring includes subfolders. Robocopy lists only the files it copies, so unchanged
     // files keep the progress below 100 % until the task is done.
     // Tasks that copy the same source to other destinations share one scan.
@@ -3417,9 +3682,63 @@ void COpyController::startTask(CopyTask &task)
             break;
         }
     }
+    if (!task.scan && task.remoteSource) {
+        // A source on a node is listed on a worker thread, with the account robocopy uses, so
+        // a slow or unreachable node does not hold up the window. Robocopy starts afterwards.
+        task.scanning = true;
+        task.message = QStringLiteral("Listing the source on the node…");
+        const int taskId = task.id;
+        const int attempt = ++task.scanAttempt;
+        const QString source = task.source;
+        const QString pattern = task.filePattern;
+        const QString account = task.accountName;
+        const bool recursive = task.mirror;
+        const bool skipHidden = task.skipHidden;
+        const bool skipSourceControl = task.skipSourceControl;
+        const bool indexFiles = !task.multithreaded;
+        const std::shared_ptr<std::atomic_bool> cancelled = m_scansCancelled;
+        m_targetPool.start([this, taskId, attempt, source, pattern, account, recursive, skipHidden, skipSourceControl, indexFiles, cancelled]() {
+            QSharedPointer<const SourceScan> scan;
+            QString error;
+            COpyTargets::runAs(account, [&]() {
+                scan = scanSource(source, pattern, recursive, skipHidden, skipSourceControl, indexFiles, cancelled.get());
+            }, &error);
+            QMetaObject::invokeMethod(this, [this, taskId, attempt, scan, error]() {
+                finishScan(taskId, attempt, scan, error);
+            }, Qt::QueuedConnection);
+        });
+        scheduleTasksChanged();
+        return;
+    }
     if (!task.scan) {
         task.scan = scanSource(task.source, task.filePattern, task.mirror, task.skipHidden, task.skipSourceControl, !task.multithreaded);
     }
+    launchTask(task);
+}
+
+void COpyController::finishScan(int taskId, int attempt, const QSharedPointer<const SourceScan> &scan, const QString &error)
+{
+    CopyTask *task = taskById(taskId);
+    // Stopped, retried or removed while listing.
+    if (!task || !task->scanning || task->scanAttempt != attempt) {
+        return;
+    }
+    task->scanning = false;
+    if (!error.isEmpty()) {
+        // Robocopy reports whether it can use the account itself; only the progress is unknown.
+        appendLog(QStringLiteral("[%1] Could not list %2 before copying: %3").arg(task->jobName, QDir::toNativeSeparators(task->source), error));
+    }
+    if (scan) {
+        task->scan = scan;
+    } else {
+        task->scan = QSharedPointer<SourceScan>::create();
+    }
+    launchTask(*task);
+}
+
+void COpyController::launchTask(CopyTask &task)
+{
+    const int taskId = task.id;
     task.totalFiles = task.scan->fileCount;
     task.totalBytes = task.scan->totalBytes;
     task.filesStarted = 0;
