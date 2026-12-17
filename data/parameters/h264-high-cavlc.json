@@ -1,0 +1,34 @@
+{
+  "codecParameters": {
+    "options": [
+      {
+        "name": "profile",
+        "value": "high"
+      },
+      {
+        "name": "level",
+        "value": "52"
+      },
+      {
+        "name": "coder",
+        "value": "0"
+      },
+      {
+        "name": "x264-params",
+        "value": "me=umh:merange=24:subme=9:trellis=2"
+      },
+      {
+        "name": "bf",
+        "value": "3"
+      },
+      {
+        "name": "g",
+        "value": "250"
+      }
+    ],
+    "pixelFormats": [
+      "yuv420p"
+    ],
+    "videoFilters": []
+  }
+}

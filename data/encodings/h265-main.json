@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "encodings": [
+    {
+      "name": "h265-main",
+      "codec": "H265",
+      "container": ".mkv",
+      "quality": 20,
+      "preset": "medium",
+      "tune": "none",
+      "bitDepth": 8,
+      "parameterFile": "../parameters/h265-main.json",
+      "useOnlyIframes": false
+    }
+  ],
+  "default": "h265-main"
+}

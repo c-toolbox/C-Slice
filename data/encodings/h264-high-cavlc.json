@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "encodings": [
+    {
+      "name": "h264-high-cavlc",
+      "codec": "H264",
+      "container": ".mkv",
+      "quality": 20,
+      "preset": "medium",
+      "tune": "none",
+      "bitDepth": 8,
+      "parameterFile": "../parameters/h264-high-cavlc.json",
+      "useOnlyIframes": false
+    }
+  ],
+  "default": "h264-high-cavlc"
+}

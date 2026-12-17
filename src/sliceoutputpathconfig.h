@@ -37,7 +37,7 @@ struct OutputPathEntry {
 //   "outputs": [ { "window": "GUI", "directory": "D:/Renders/gui", "suffix": "_gui" },
 //                { "windows": [ "Node1", "Node2" ], "directory": "nodes" },
 //                { "window": "ch1", "suffix": "_1",
-//                  "metadata": { "distort": "... FR={frames})" } } ]
+//                  "metadata": { "title": "Front", "comment": "{frames} frames" } } ]
 // }
 //
 // Windows without an entry are written to <output directory>/<window>/<base name>.<ext>.

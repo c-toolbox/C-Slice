@@ -1,0 +1,22 @@
+{
+  "codecParameters": {
+    "options": [
+      {
+        "name": "profile",
+        "value": "main10"
+      },
+      {
+        "name": "bf",
+        "value": "4"
+      },
+      {
+        "name": "g",
+        "value": "250"
+      }
+    ],
+    "pixelFormats": [
+      "yuv420p10le"
+    ],
+    "videoFilters": []
+  }
+}

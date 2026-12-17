@@ -64,6 +64,22 @@ bin/
 
 `data/encodings/*.json` contains optional encoding configs that assign different encodings to different SGCT windows, for example H.264 for the `GUI` window and Hap for `Node1`-`Node6`. See [Encoding outputs](../media/encoding-outputs.md#per-output-encoding).
 
+C-Slice includes four encoding configs for playback systems that expect a specific long-GOP stream
+format. Each applies to every output and uses the parameter file of the same name in
+`data/parameters`:
+
+| Encoding config | Stream |
+| --- | --- |
+| `h264-high422-cavlc.json` | H.264 High 4:2:2, level 4.2, CAVLC, 8-bit |
+| `h264-high-cavlc.json` | H.264 High, level 5.2, CAVLC, 8-bit |
+| `h265-main10.json` | H.265 Main 10, 4:2:0, 10-bit |
+| `h265-main.json` | H.265 Main, 4:2:0, 8-bit |
+
+All four use preset medium, no tune, CRF 20 and `.mkv`. The H.264 configs use x264 motion
+search `umh`, range 24, subme 9 and trellis 2. Keyframe spacing and B-frames are the encoder
+defaults (keyframes 25–250 frames apart), set in the parameter files, which override the
+encoding settings in the UI.
+
 ## Output path configs
 
 `data/output-paths/*.json` contains optional output path configs that set the folder, file name suffix and container metadata of each SGCT window output. `example.json` shows the format. See [Output path configs](../workflow/basic-slice.md#output-path-configs).
