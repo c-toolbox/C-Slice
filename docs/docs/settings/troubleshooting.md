@@ -61,6 +61,10 @@ While no frame has been rendered for 30 seconds, the remaining time in the Progr
 
 Press **Read metadata** after choosing a video file. If the fields remain empty, check that MPV can open the file by opening it in the **Video Preview** window. Confirm the file path is accessible and not locked by another process.
 
+### The CPU decodes the video in hardware mode
+
+With **Video decoding mode** *Hardware* or *Hybrid*, the log tells which decoder is used. If it says `is decoded on the CPU`, MPV has no hardware decoder that it can use for this video. It needs one for the codec, profile and size of the video in the GPU, the driver and `libmpv`. MPV gets its decoders from the FFmpeg that `libmpv` was built with, which must have been built with `nvdec` (NVIDIA) or `d3d11va`.
+
 ### Decoding artifacts or wrong frames
 
 Switch **Video decoding mode** from *Hardware* to *Software* in the Performance section. Some GPUs or drivers produce artifacts with hardware-accelerated decoding for specific codecs or resolutions.

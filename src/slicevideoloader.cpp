@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <utility>
 
 namespace {
 
@@ -161,6 +162,8 @@ bool SliceVideoLoader::addSource(const SliceSourceOptions &sourceOptions,
     if (decodingMode == MpvVideo::DecodingMode::Hybrid) {
         source.video->setHybridRightEye(isRightEye);
     }
+    source.reportDecoder = decodingMode == MpvVideo::DecodingMode::Hardware ||
+        (decodingMode == MpvVideo::DecodingMode::Hybrid && !isRightEye);
 
     if (!source.video->initializeMpv(errorMessage)) {
         destroySource(source);
@@ -360,6 +363,12 @@ std::optional<SliceVerificationError> SliceVideoLoader::takeFirstFailure()
     return failure;
 }
 
+std::vector<std::string> SliceVideoLoader::takeLogMessages()
+{
+    std::lock_guard lock(m_logMutex);
+    return std::exchange(m_logMessages, {});
+}
+
 SliceVideoLoader::Metadata SliceVideoLoader::probeMetadata(const std::filesystem::path &path)
 {
     Metadata metadata;
@@ -491,6 +500,15 @@ void SliceVideoLoader::takeRequestedFrame(SourceState &source, int frameIndex)
         source.video->render();
         source.currentLayer.textureId = source.video->textureId();
         source.currentLayer.textureReady = true;
+        if (source.reportDecoder) {
+            source.reportDecoder = false;
+            const std::string decoder = source.video->hardwareDecoder();
+            const std::string name = pathToUtf8(source.input.filename());
+            std::lock_guard lock(m_logMutex);
+            m_logMessages.push_back(decoder.empty()
+                ? std::format("Video {} is decoded on the CPU: libmpv has no hardware decoder that can be used for it", name)
+                : std::format("Video {} is decoded with the hardware decoder {}", name, decoder));
+        }
         break;
     case MpvVideo::RequestState::EndOfVideo:
         // The video has fewer frames than expected. Its last frame stays visible.

@@ -95,6 +95,11 @@ public:
     // progressively corrupt frames as the decode surface pool cycles.
     void setSoftwareRendering(bool enabled);
 
+    // The hardware decoder that mpv uses for the video, for example "nvdec". Empty when mpv
+    // decodes on the CPU, which it also does when it finds no usable hardware decoder. Only
+    // known after the first frame.
+    std::string hardwareDecoder() const;
+
     // When external ownership is enabled, MpvVideo makes no direct OpenGL calls
     // for its texture/FBO. Instead the owner allocates them (using whatever GL
     // function loader it has, e.g. QOpenGLFunctions) and supplies them through

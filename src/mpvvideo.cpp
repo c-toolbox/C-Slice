@@ -195,6 +195,14 @@ void MpvVideo::setSoftwareRendering(bool enabled)
     }
 }
 
+std::string MpvVideo::hardwareDecoder() const
+{
+    char *property = m_handle ? mpv_get_property_string(m_handle, "hwdec-current") : nullptr;
+    std::string decoder = property ? property : "";
+    mpv_free(property);
+    return decoder == "no" ? std::string() : decoder;
+}
+
 bool MpvVideo::initializeGL(std::string* errorMessage)
 {
     if (m_glInitialized) {

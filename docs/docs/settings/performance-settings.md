@@ -32,7 +32,7 @@ If the machine starts paging memory to disk, reduce loading threads or the memor
 When **Input type** is set to *Video*, the **Video decoding mode** control sets how MPV decodes the source file:
 
 - **Software** — CPU decoding. Compatible with all systems. Use this as a fallback if hardware decoding causes artifacts or errors.
-- **Hardware** — GPU-accelerated decoding. Faster on supported hardware. Requires a compatible GPU and driver.
+- **Hardware** — GPU-accelerated decoding. Requires a compatible GPU and driver, and a `libmpv` with a hardware decoder for them. MPV decodes on the CPU when it has none for the video. The log tells which decoder is used.
 - **Hybrid** — Hardware decoding for the left-eye video, software decoding for the right-eye video. Use this when the GPU cannot sustain two concurrent hardware-decode streams in stereo mode.
 
 ## Benchmark modes

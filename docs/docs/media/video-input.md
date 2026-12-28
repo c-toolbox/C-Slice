@@ -59,10 +59,12 @@ The **Video decoding mode** control is in the **Performance** section of the mai
 | Mode | Description |
 |------|-------------|
 | **Software** | CPU decoding. Compatible with all systems. Slower on high-resolution or high-bitrate sources. |
-| **Hardware** | GPU-accelerated decoding. Faster on supported hardware. Requires a compatible GPU and driver. |
+| **Hardware** | GPU-accelerated decoding. Requires a compatible GPU and driver, and a `libmpv` with a hardware decoder for them (`nvdec` or `d3d11va`). MPV decodes on the CPU when it has none for the video. |
 | **Hybrid** | Hardware decoding for the left-eye video, software decoding for the right-eye video. Useful when the GPU cannot handle two concurrent hardware-decode streams in stereo mode. |
 
 Start with **Hardware** on a GPU workstation. Fall back to **Software** if you see decoding artifacts or errors in the log. Use **Hybrid** for stereo when hardware decode is available but causes issues with dual-stream playback.
+
+With **Hardware** and **Hybrid**, the log tells which decoder is used, for example `Video show_left.mp4 is decoded with the hardware decoder nvdec`. If it says that the video is decoded on the CPU, the mode has the same effect as **Software**.
 
 ## Video Preview
 

@@ -53,6 +53,7 @@ public:
     int totalFrameCount() const override;
     int effectiveLoadingThreadCount() const override;
     std::optional<SliceVerificationError> takeFirstFailure() override;
+    std::vector<std::string> takeLogMessages() override;
 
     struct Metadata {
         bool ok = false;
@@ -85,6 +86,7 @@ private:
         int loadedFrameCount = 0;
         int totalFrameCount = 0;
         bool initialized = false;
+        bool reportDecoder = false;        // Log which decoder is used for the first frame
     };
 
     static void applyRenderOptions(SliceLayer &layer, const SliceRenderOptions &options);
@@ -99,6 +101,8 @@ private:
     std::vector<SourceState> m_sources;
     mutable std::mutex m_mutex;
     std::deque<SliceVerificationError> m_failures;
+    std::mutex m_logMutex; // Protects m_logMessages
+    std::vector<std::string> m_logMessages;
     bool m_started = false;
     bool m_paused = false;
     int m_currentFrameIndex = 0;
