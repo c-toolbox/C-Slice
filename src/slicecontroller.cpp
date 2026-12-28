@@ -1481,6 +1481,7 @@ void SliceController::createNodeProcess()
 
 void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
+    const bool aborted = m_abortRequested; // handleProcessFinish() resets it
     if (exitStatus == QProcess::NormalExit && exitCode == 0 && !m_verifyingSlice) {
         writeCopyManifest();
     }
@@ -1491,12 +1492,9 @@ void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus e
         updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
             m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
     }
-    if (exitStatus == QProcess::NormalExit && exitCode == 0 && m_sliceTotalFrames > 0) {
-        updateSliceProgress(m_sliceTotalFrames, m_sliceTotalFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
-            m_verifyingSlice ? QStringLiteral("Verified.") : QStringLiteral("Completed."));
-    }
-    else if (m_sliceTotalFrames > 0 && m_lastSliceError.isEmpty()) {
-        updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime, QStringLiteral("Stopped."));
+    else if (m_sliceTotalFrames > 0) {
+        updateSliceProgress(m_sliceLoadedFrames, m_sliceRenderedFrames, m_sliceTotalFrames, m_sliceCurrentFrame, m_sliceElapsedTime,
+            aborted ? QStringLiteral("Stopped.") : QStringLiteral("Failed."));
     }
     appendLog(QStringLiteral("C-Slice node finished with exit code %1 (%2).")
         .arg(exitCode)
@@ -4681,13 +4679,8 @@ void SliceController::handleProcessOutputLine(const QString &line)
     }
 
     if (trimmed.startsWith(QStringLiteral("Exporting took"))) {
+        // Whether the job has succeeded is known when the node exits.
         finishSliceRemainingTime(allSliceFramesRendered() ? QStringLiteral("00:00:00") : QString());
-        updateSliceProgress(m_sliceLoadedFrames,
-            m_sliceRenderedFrames,
-            m_sliceTotalFrames,
-            m_sliceCurrentFrame,
-            m_sliceElapsedTime,
-            QStringLiteral("Completed."));
     }
     appendLog(trimmed);
 }

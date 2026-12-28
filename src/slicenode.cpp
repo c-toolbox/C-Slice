@@ -161,6 +161,8 @@ int lastReportedRenderedFrames = -1;
 double lastProgressReportTime = -1.0;
 bool shouldCapture = false;
 bool receivedTerminate = false;
+// An output could not be opened. The others are still written, but the job has failed.
+bool outputMissing = false;
 bool externalConnected = false;
 std::atomic_bool pauseRequested = false;
 bool loaderPauseApplied = false;
@@ -1807,7 +1809,8 @@ void initializeEncoders()
 
         const std::optional<size_t> outputIndex = windowIndexForOutput(identifier);
         if (!outputIndex) {
-            std::cerr << std::format("No SGCT window output matches identifier '{}'.\n", identifier);
+            reportCriticalError(std::format("No SGCT window output matches identifier '{}'", identifier));
+            outputMissing = true;
             continue;
         }
 
@@ -1885,12 +1888,10 @@ void initializeEncoders()
         }
 
         if (!output.initializeMovie(*windows[*outputIndex], options)) {
-            std::cerr << std::format(
-                "Failed to initialize encoder for window '{}' output '{}'\n",
-                identifier,
-                CSlice::pathToUtf8(output.outputPath())
-            );
+            reportCriticalError(std::format("Failed to initialize encoder for window '{}' output '{}'",
+                identifier, CSlice::pathToUtf8(output.outputPath())));
             output.setActive(false);
+            outputMissing = true;
         }
         else if (isNvencEncoderName(options.hardwareEncoderName)) {
             if (output.usingCudaInterop()) {
@@ -1946,6 +1947,7 @@ int CSlice::Node::run(int argc, char **argv)
     lastProgressReportTime = -1.0;
     shouldCapture = false;
     receivedTerminate = false;
+    outputMissing = false;
     externalConnected = false;
     pauseRequested = false;
     loaderPauseApplied = false;
@@ -2072,5 +2074,5 @@ int CSlice::Node::run(int argc, char **argv)
     sgct::Engine::instance().exec();
     diagnostics::stop();
     sgct::Engine::destroy();
-    return receivedTerminate ? EXIT_FAILURE : EXIT_SUCCESS;
+    return receivedTerminate || outputMissing ? EXIT_FAILURE : EXIT_SUCCESS;
 }
