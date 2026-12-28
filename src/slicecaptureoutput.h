@@ -9,12 +9,13 @@
 #define CSLICE_SPLITCAPTUREOUTPUT_H
 
 #include "sliceencoder.h"
+#include "worksignal.h"
 
 #include <sgct/glm.h>
 #include <sgct/opengl.h>
 
+#include <atomic>
 #include <filesystem>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -55,13 +56,20 @@ public:
     SliceCaptureOutput& operator=(SliceCaptureOutput&&) noexcept = default;
     ~SliceCaptureOutput();
 
-    void configure(std::filesystem::path output, GLenum pixelFormat, int bytesPerPixel, int captureSlotCount);
+    // slotFreed is notified when the encoder is done with a frame, so that the next one can be
+    // captured. It has to outlive this object.
+    void configure(std::filesystem::path output, GLenum pixelFormat, int bytesPerPixel, int captureSlotCount, WorkSignal* slotFreed);
     bool initializeMovie(const sgct::Window& window, const EncoderOptions& options);
 
-    bool issueReadback(sgct::Window& window, int frameIndex, int sequenceIndex);
-    bool blitReadback(sgct::Window& window, int frameIndex, int sequenceIndex);
-    bool pump(sgct::Window& window, bool block, bool& submittedFrame);
-    bool finish(sgct::Window& window);
+    // Starts copying the window's image to a free slot. The frames have to be started in order,
+    // sequenceIndex counts them from 0.
+    bool startReadback(sgct::Window& window, int sequenceIndex);
+    // Hands the frames that have arrived from the GPU to the encoder. Never waits, unless block
+    // is true: then it waits for all readbacks. Returns false when that or encoding failed.
+    bool pump(bool block = false);
+    // Ends the movie once all readbacks are handed over. Uses no GL, so that all outputs can do
+    // this at the same time, each on a thread of its own.
+    bool finishMovie();
     void cleanup();
 
     bool active() const;
@@ -71,6 +79,8 @@ public:
     bool usingNvencHardwareFrames() const;
     bool nvencHardwareFramesRequested() const;
     bool readbackQueueFull() const;
+    // The number of frames that have arrived from the GPU, which no longer needs their source.
+    int readBackFrameCount() const;
     int encodedFrameCount() const;
 
     const std::filesystem::path& outputPath() const;
@@ -82,35 +92,37 @@ public:
 
 private:
     struct ReadbackSlot {
+        enum class State {
+            Free,
+            Reading, // the GPU is writing the frame
+            Encoding // the encoder is reading the frame; it sets the slot free from its thread
+        };
+
+        GLuint framebuffer = 0;
         GLuint pbo = 0;
-        GLuint captureTexture = 0;
-        GLuint captureFramebuffer = 0;
-        GLuint blitFramebuffer = 0;
+        // The memory of the buffer, which stays mapped so that the encoder can read from it.
+        const unsigned char* pixels = nullptr;
         std::size_t bytes = 0;
-        glm::ivec2 resolution;
         GLsync fence = nullptr;
-        bool pending = false;
-        int frameIndex = -1;
         int sequenceIndex = -1;
+        std::atomic<State> state = State::Free;
     };
 
-    bool ensureReadbackSlotPbo(ReadbackSlot& slot, glm::ivec2 resolution);
-    bool ensureCaptureSlotTarget(ReadbackSlot& slot, glm::ivec2 resolution);
-    bool readbackSlotReady(ReadbackSlot& slot, bool block);
-    bool collectReadyReadbacks(sgct::Window& window, bool block);
+    ReadbackSlot* freeReadbackSlot() const;
+    bool ensureReadbackSlotPbo(ReadbackSlot& slot);
     void destroyReadbackSlot(ReadbackSlot& slot);
-    std::size_t pendingReadbackSlotCount() const;
 
     std::filesystem::path m_output;
     std::unique_ptr<SliceEncoder> m_encoder;
     std::vector<unsigned char> m_pixels;
     glm::ivec2 m_resolution = glm::ivec2{ 0, 0 };
-    std::vector<ReadbackSlot> m_readbackSlots;
-    std::map<int, std::vector<unsigned char>> m_completedFrames;
+    // The encoder's thread refers to the slots, so they must not move.
+    std::vector<std::unique_ptr<ReadbackSlot>> m_readbackSlots;
+    WorkSignal* m_slotFreed = nullptr;
     GLenum m_pixelFormat = GL_RGBA;
     int m_bytesPerPixel = 4;
     int m_captureSlotCount = 4;
-    int m_nextSequenceToEncode = 0;
+    int m_readBackFrames = 0;
     bool m_active = false;
 };
 

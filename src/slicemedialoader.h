@@ -17,6 +17,8 @@
 
 namespace CSlice {
 
+class WorkSignal;
+
 struct SliceSourceOptions {
     std::filesystem::path input;
     std::string identifier;
@@ -71,6 +73,10 @@ public:
     virtual ~SliceMediaLoader() = default;
 
     virtual void configureBudgets(int loadingThreadCount) = 0;
+    // Set before startLoading() by a caller that wants to sleep while the next frame is not
+    // ready. A loader that notifies the signal whenever a worker thread has finished something
+    // returns true; for the others the caller has to keep polling.
+    virtual bool setWorkSignal(WorkSignal* /*signal*/) { return false; }
     virtual bool addSource(const SliceSourceOptions &sourceOptions,
         const SliceRenderOptions &renderOptions,
         std::string *errorMessage = nullptr) = 0;
@@ -83,6 +89,7 @@ public:
     virtual void uploadPendingTextures(int frameIndex, bool forceCurrentFrame = false) = 0;
     virtual void advanceFrames() = 0;
     virtual bool showFrame(int frameIndex, bool allowFailedFrames = false) = 0;
+    // Gives the textures of the frames up to this one back. The GPU must be done with them.
     virtual void releaseFrame(int frameIndex) = 0;
     virtual void cleanup() = 0;
 

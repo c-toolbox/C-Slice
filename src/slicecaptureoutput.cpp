@@ -11,7 +11,7 @@
 #include <sgct/window.h>
 
 #include <algorithm>
-#include <cstring>
+#include <cstdio>
 
 namespace CSlice {
 
@@ -22,13 +22,14 @@ SliceCaptureOutput::~SliceCaptureOutput()
     cleanup();
 }
 
-void SliceCaptureOutput::configure(std::filesystem::path output, GLenum pixelFormat, int bytesPerPixel, int captureSlotCount)
+void SliceCaptureOutput::configure(std::filesystem::path output, GLenum pixelFormat, int bytesPerPixel, int captureSlotCount, WorkSignal* slotFreed)
 {
     cleanup();
     m_output = std::move(output);
     m_pixelFormat = pixelFormat;
     m_bytesPerPixel = bytesPerPixel;
     m_captureSlotCount = std::max(1, captureSlotCount);
+    m_slotFreed = slotFreed;
     m_active = true;
 }
 
@@ -60,7 +61,7 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     m_encoder->setParameterFile(options.parameterFile);
     m_encoder->setContainerMetadata(options.containerMetadata);
     m_encoder->setInputPixelFormat(AV_PIX_FMT_BGR24);
-    if (!m_encoder->init(m_output, resolution.x, resolution.y, options.maxEncoderThreads)) {
+    if (!m_encoder->init(m_output, m_resolution.x, m_resolution.y, options.maxEncoderThreads)) {
         m_encoder.reset();
         m_active = false;
         return false;
@@ -68,190 +69,109 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     return true;
 }
 
-bool SliceCaptureOutput::blitReadback(sgct::Window& window, int frameIndex, int sequenceIndex)
+bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
 {
     const GLuint sourceTexture = window.frameBufferTextureEye(sgct::Eye::MonoOrLeft);
-    if (sourceTexture == 0) {
-        return false;
-    }
-
     const glm::ivec2 resolution = window.framebufferResolution();
-    if (resolution.x <= 0 || resolution.y <= 0) {
+    if (sourceTexture == 0 || resolution.x <= 0 || resolution.y <= 0) {
         return false;
     }
 
-    window.makeOpenGLContextCurrent();
-    if (m_readbackSlots.empty()) {
-        m_readbackSlots.resize(static_cast<std::size_t>(m_captureSlotCount));
-    }
-
-    ReadbackSlot* slot = nullptr;
-    for (ReadbackSlot& candidate : m_readbackSlots) {
-        if (!candidate.pending) {
-            slot = &candidate;
-            break;
-        }
-    }
-    if (!slot || !ensureReadbackSlotPbo(*slot, resolution) || !ensureCaptureSlotTarget(*slot, resolution)) {
+    // An encoder can not change its size.
+    if (m_encoder && resolution != m_resolution) {
         return false;
     }
+    m_resolution = resolution;
 
-    if (slot->fence) {
-        glDeleteSync(slot->fence);
-        slot->fence = nullptr;
+    // SGCT draws to the window's texture in this context, so no synchronization is needed.
+    sgct::Window::makeSharedContextCurrent();
+    while (m_readbackSlots.size() < static_cast<std::size_t>(m_captureSlotCount)) {
+        m_readbackSlots.push_back(std::make_unique<ReadbackSlot>());
+    }
+    ReadbackSlot* slot = freeReadbackSlot();
+    if (!slot || !ensureReadbackSlotPbo(*slot)) {
+        return false;
     }
 
     GLint previousReadFramebuffer = 0;
-    GLint previousDrawFramebuffer = 0;
-    GLint previousViewport[4] = { 0, 0, 0, 0 };
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previousDrawFramebuffer);
-    glGetIntegerv(GL_VIEWPORT, previousViewport);
-
-    if (slot->blitFramebuffer == 0) {
-        glGenFramebuffers(1, &slot->blitFramebuffer);
+    if (slot->framebuffer == 0) {
+        glGenFramebuffers(1, &slot->framebuffer);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, slot->blitFramebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, slot->framebuffer);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sourceTexture, 0);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, slot->captureFramebuffer);
-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
-    glBlitFramebuffer(0,
-        0,
-        resolution.x,
-        resolution.y,
-        0,
-        0,
-        resolution.x,
-        resolution.y,
-        GL_COLOR_BUFFER_BIT,
-        GL_NEAREST);
-
     glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->pbo);
-    glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(slot->bytes), nullptr, GL_STREAM_READ);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, resolution.x, resolution.y, m_pixelFormat, GL_UNSIGNED_BYTE, nullptr);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
     glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(previousDrawFramebuffer));
-    glViewport(previousViewport[0], previousViewport[1], previousViewport[2], previousViewport[3]);
 
     slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     glFlush();
-    slot->pending = true;
-    slot->frameIndex = frameIndex;
     slot->sequenceIndex = sequenceIndex;
+    slot->state = ReadbackSlot::State::Reading;
     return true;
 }
 
-bool SliceCaptureOutput::issueReadback(sgct::Window& window, int frameIndex, int sequenceIndex)
+bool SliceCaptureOutput::pump(bool block)
 {
-    const GLuint texture = window.frameBufferTextureEye(sgct::Eye::MonoOrLeft);
-    if (texture == 0) {
-        return false;
-    }
-
-    const glm::ivec2 resolution = window.framebufferResolution();
-    if (resolution.x <= 0 || resolution.y <= 0) {
-        return false;
-    }
-
-    window.makeOpenGLContextCurrent();
-    if (m_readbackSlots.empty()) {
-        m_readbackSlots.resize(static_cast<std::size_t>(m_captureSlotCount));
-    }
-
-    ReadbackSlot* slot = nullptr;
-    for (ReadbackSlot& candidate : m_readbackSlots) {
-        if (!candidate.pending) {
-            slot = &candidate;
+    // The GPU needs a fraction of a second for the few frames there can be, unless it hangs.
+    constexpr GLuint64 maxWait = 30'000'000'000; // nanoseconds
+    while (m_active) {
+        const auto it = std::ranges::find_if(m_readbackSlots, [this](const std::unique_ptr<ReadbackSlot>& slot) {
+            return slot->state == ReadbackSlot::State::Reading && slot->sequenceIndex == m_readBackFrames;
+        });
+        if (it == m_readbackSlots.end()) {
             break;
         }
-    }
-    if (!slot || !ensureReadbackSlotPbo(*slot, resolution)) {
-        return false;
-    }
 
-    if (slot->fence) {
-        glDeleteSync(slot->fence);
-        slot->fence = nullptr;
-    }
-
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->pbo);
-    glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(slot->bytes), nullptr, GL_STREAM_READ);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, m_pixelFormat, GL_UNSIGNED_BYTE, nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
-    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    glFlush();
-    slot->pending = true;
-    slot->frameIndex = frameIndex;
-    slot->sequenceIndex = sequenceIndex;
-    return true;
-}
-
-bool SliceCaptureOutput::pump(sgct::Window& window, bool block, bool& submittedFrame)
-{
-    submittedFrame = false;
-    if (!m_active) {
-        return true;
-    }
-
-    if (!collectReadyReadbacks(window, block)) {
-        return false;
-    }
-
-    if (!m_encoder) {
-        if (!m_completedFrames.empty()) {
-            m_completedFrames.clear();
-            submittedFrame = true;
+        ReadbackSlot& slot = **it;
+        const GLenum waitResult = glClientWaitSync(slot.fence, 0, block ? maxWait : 0);
+        if (waitResult == GL_TIMEOUT_EXPIRED && !block) {
+            break;
         }
-        return true;
-    }
-
-    auto it = m_completedFrames.find(m_nextSequenceToEncode);
-    if (it == m_completedFrames.end()) {
-        return true;
-    }
-
-    if (!m_encoder->addRgbaPixels(it->second.data())) {
-        return false;
-    }
-
-    m_completedFrames.erase(it);
-    ++m_nextSequenceToEncode;
-    submittedFrame = true;
-    return true;
-}
-
-bool SliceCaptureOutput::finish(sgct::Window& window)
-{
-    while (m_encoder && (pendingReadbackSlotCount() > 0 || !m_completedFrames.empty())) {
-        bool submittedFrame = false;
-        if (!pump(window, true, submittedFrame)) {
+        if (waitResult != GL_ALREADY_SIGNALED && waitResult != GL_CONDITION_SATISFIED) {
+            std::fprintf(stderr, "Could not read frame %d back from the GPU\n", slot.sequenceIndex);
             return false;
         }
-        if (!submittedFrame && pendingReadbackSlotCount() == 0) {
-            return m_completedFrames.empty();
+        glDeleteSync(slot.fence);
+        slot.fence = nullptr;
+        ++m_readBackFrames;
+
+        if (!m_encoder) {
+            slot.state = ReadbackSlot::State::Free;
+            continue;
+        }
+        slot.state = ReadbackSlot::State::Encoding;
+        const bool queued = m_encoder->queueFrame(slot.pixels, [&slot, slotFreed = m_slotFreed]() {
+            slot.state = ReadbackSlot::State::Free;
+            if (slotFreed) {
+                slotFreed->notify();
+            }
+        });
+        if (!queued) {
+            return false;
         }
     }
-    return true;
+    return ok();
+}
+
+bool SliceCaptureOutput::finishMovie()
+{
+    return !m_encoder || m_encoder->drain();
 }
 
 void SliceCaptureOutput::cleanup()
 {
-    for (ReadbackSlot& slot : m_readbackSlots) {
-        destroyReadbackSlot(slot);
+    // The encoder still reads from the slots until it is gone.
+    m_encoder.reset();
+    for (const std::unique_ptr<ReadbackSlot>& slot : m_readbackSlots) {
+        destroyReadbackSlot(*slot);
     }
     m_readbackSlots.clear();
-    m_completedFrames.clear();
-    m_encoder.reset();
     m_pixels.clear();
-    m_nextSequenceToEncode = 0;
+    m_readBackFrames = 0;
     m_active = false;
 }
 
@@ -287,12 +207,17 @@ bool SliceCaptureOutput::nvencHardwareFramesRequested() const
 
 bool SliceCaptureOutput::readbackQueueFull() const
 {
-    return pendingReadbackSlotCount() >= static_cast<std::size_t>(m_captureSlotCount);
+    return m_readbackSlots.size() >= static_cast<std::size_t>(m_captureSlotCount) && !freeReadbackSlot();
+}
+
+int SliceCaptureOutput::readBackFrameCount() const
+{
+    return m_readBackFrames;
 }
 
 int SliceCaptureOutput::encodedFrameCount() const
 {
-    return m_nextSequenceToEncode;
+    return m_encoder ? m_encoder->processedFrameCount() : m_readBackFrames;
 }
 
 const std::filesystem::path& SliceCaptureOutput::outputPath() const
@@ -325,111 +250,32 @@ std::vector<unsigned char>& SliceCaptureOutput::pixels()
     return m_pixels;
 }
 
-bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot, glm::ivec2 resolution)
+SliceCaptureOutput::ReadbackSlot* SliceCaptureOutput::freeReadbackSlot() const
 {
-    const std::size_t bytes = static_cast<std::size_t>(resolution.x) *
-        static_cast<std::size_t>(resolution.y) * static_cast<std::size_t>(m_bytesPerPixel);
-    if (bytes == 0) {
-        return false;
-    }
-
-    m_resolution = resolution;
-    slot.resolution = resolution;
-    if (slot.pbo == 0) {
-        glGenBuffers(1, &slot.pbo);
-    }
-    if (slot.bytes != bytes) {
-        slot.bytes = bytes;
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
-        glBufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(slot.bytes), nullptr, GL_STREAM_READ);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    }
-    return slot.pbo != 0;
+    const auto it = std::ranges::find_if(m_readbackSlots, [](const std::unique_ptr<ReadbackSlot>& slot) {
+        return slot->state == ReadbackSlot::State::Free;
+    });
+    return it == m_readbackSlots.end() ? nullptr : it->get();
 }
 
-bool SliceCaptureOutput::ensureCaptureSlotTarget(ReadbackSlot& slot, glm::ivec2 resolution)
+bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot)
 {
-    if (slot.captureTexture == 0) {
-        glGenTextures(1, &slot.captureTexture);
-    }
-    glBindTexture(GL_TEXTURE_2D, slot.captureTexture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D,
-        0,
-        m_pixelFormat == GL_BGR ? GL_RGB8 : GL_RGBA8,
-        resolution.x,
-        resolution.y,
-        0,
-        m_pixelFormat,
-        GL_UNSIGNED_BYTE,
-        nullptr);
-    glBindTexture(GL_TEXTURE_2D, 0);
-
-    if (slot.captureFramebuffer == 0) {
-        glGenFramebuffers(1, &slot.captureFramebuffer);
-    }
-    glBindFramebuffer(GL_FRAMEBUFFER, slot.captureFramebuffer);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, slot.captureTexture, 0);
-    const GLenum drawBuffer = GL_COLOR_ATTACHMENT0;
-    glDrawBuffers(1, &drawBuffer);
-    const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    return complete;
-}
-
-bool SliceCaptureOutput::readbackSlotReady(ReadbackSlot& slot, bool block)
-{
-    if (!slot.fence) {
+    const std::size_t bytes = static_cast<std::size_t>(m_resolution.x) *
+        static_cast<std::size_t>(m_resolution.y) * static_cast<std::size_t>(m_bytesPerPixel);
+    if (slot.pixels && slot.bytes == bytes) {
         return true;
     }
 
-    const GLenum waitResult = glClientWaitSync(slot.fence,
-        block ? GL_SYNC_FLUSH_COMMANDS_BIT : 0,
-        block ? GL_TIMEOUT_IGNORED : 0);
-    if (waitResult == GL_ALREADY_SIGNALED || waitResult == GL_CONDITION_SATISFIED) {
-        glDeleteSync(slot.fence);
-        slot.fence = nullptr;
-        return true;
-    }
-    return false;
-}
-
-bool SliceCaptureOutput::collectReadyReadbacks(sgct::Window& window, bool block)
-{
-    window.makeOpenGLContextCurrent();
-    for (ReadbackSlot& slot : m_readbackSlots) {
-        if (!slot.pending) {
-            continue;
-        }
-        if (!readbackSlotReady(slot, block)) {
-            continue;
-        }
-
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
-        const auto* pixels = static_cast<const unsigned char*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER,
-            0,
-            static_cast<GLsizeiptr>(slot.bytes),
-            GL_MAP_READ_BIT));
-        if (!pixels) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            return false;
-        }
-
-        std::vector<unsigned char>& completed = m_completedFrames[slot.sequenceIndex];
-        completed.resize(slot.bytes);
-        std::memcpy(completed.data(), pixels, slot.bytes);
-
-        glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-
-        slot.pending = false;
-        slot.frameIndex = -1;
-        slot.sequenceIndex = -1;
-    }
-    return true;
+    destroyReadbackSlot(slot);
+    // Client storage puts the buffer in memory that the CPU reads at full speed.
+    constexpr GLbitfield access = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glGenBuffers(1, &slot.pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+    glBufferStorage(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, access | GL_CLIENT_STORAGE_BIT);
+    slot.pixels = static_cast<const unsigned char*>(glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), access));
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    slot.bytes = bytes;
+    return slot.pixels != nullptr;
 }
 
 void SliceCaptureOutput::destroyReadbackSlot(ReadbackSlot& slot)
@@ -439,32 +285,17 @@ void SliceCaptureOutput::destroyReadbackSlot(ReadbackSlot& slot)
         slot.fence = nullptr;
     }
     if (slot.pbo != 0) {
-        glDeleteBuffers(1, &slot.pbo);
+        glDeleteBuffers(1, &slot.pbo); // also unmaps it
         slot.pbo = 0;
     }
-    if (slot.captureFramebuffer != 0) {
-        glDeleteFramebuffers(1, &slot.captureFramebuffer);
-        slot.captureFramebuffer = 0;
+    if (slot.framebuffer != 0) {
+        glDeleteFramebuffers(1, &slot.framebuffer);
+        slot.framebuffer = 0;
     }
-    if (slot.blitFramebuffer != 0) {
-        glDeleteFramebuffers(1, &slot.blitFramebuffer);
-        slot.blitFramebuffer = 0;
-    }
-    if (slot.captureTexture != 0) {
-        glDeleteTextures(1, &slot.captureTexture);
-        slot.captureTexture = 0;
-    }
+    slot.pixels = nullptr;
     slot.bytes = 0;
-    slot.pending = false;
-    slot.frameIndex = -1;
     slot.sequenceIndex = -1;
-}
-
-std::size_t SliceCaptureOutput::pendingReadbackSlotCount() const
-{
-    return static_cast<std::size_t>(std::ranges::count_if(m_readbackSlots, [](const ReadbackSlot& slot) {
-        return slot.pending;
-    }));
+    slot.state = ReadbackSlot::State::Free;
 }
 
 } // namespace CSlice

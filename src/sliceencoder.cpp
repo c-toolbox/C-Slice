@@ -283,19 +283,6 @@ bool codecSupports10Bit(AVCodecID codecId)
     return codecId == AV_CODEC_ID_H264 || codecId == AV_CODEC_ID_HEVC || codecId == AV_CODEC_ID_PRORES || codecId == AV_CODEC_ID_FFV1;
 }
 
-int bytesPerPixelForFormat(AVPixelFormat pixelFormat)
-{
-    switch (pixelFormat) {
-        case AV_PIX_FMT_BGR24:
-        case AV_PIX_FMT_RGB24:
-            return 3;
-        case AV_PIX_FMT_BGRA:
-        case AV_PIX_FMT_RGBA:
-        default:
-            return 4;
-    }
-}
-
 } // namespace
 
 namespace CSlice {
@@ -401,7 +388,6 @@ void SliceEncoder::setContainerMetadata(std::vector<std::pair<std::string, std::
 void SliceEncoder::setInputPixelFormat(AVPixelFormat pixelFormat)
 {
     m_inputPixelFormat = pixelFormat;
-    m_inputBytesPerPixel = bytesPerPixelForFormat(pixelFormat);
 }
 
 bool SliceEncoder::init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads)
@@ -613,36 +599,42 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     return true;
 }
 
-bool SliceEncoder::addRgbaPixels(const unsigned char *pixels)
+bool SliceEncoder::queueFrame(const unsigned char *pixels, std::function<void()> released)
 {
-    if (!pixels) {
+    if (!pixels || !m_ok) {
         return false;
     }
 
-    const size_t bytes = static_cast<size_t>(m_width) * static_cast<size_t>(m_height) * static_cast<size_t>(m_inputBytesPerPixel);
     {
-        std::unique_lock<std::mutex> lock(m_workerMutex);
-        m_workerDone.wait(lock, [this]() {
-            return m_workerFrameDone;
-        });
-
-        if (!m_ok || m_workerFatalError.load()) {
-            m_ok = false;
-            return false;
-        }
-
-        if (m_workerPixels.size() != bytes) {
-            m_workerPixels.resize(bytes);
-        }
-        std::memcpy(m_workerPixels.data(), pixels, bytes);
-        m_workerFrameDone = false;
+        std::lock_guard<std::mutex> lock(m_workerMutex);
+        m_queue.push_back(QueuedFrame{ pixels, std::move(released) });
     }
     m_workerStart.notify_one();
     return true;
 }
 
-bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels)
+int SliceEncoder::processedFrameCount() const
 {
+    return m_processedFrames.load();
+}
+
+bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels, const std::function<void()> &released)
+{
+    // The pixels are given back as soon as they are converted, so that the next frame can be
+    // read into them while this one is encoded, and in any case when this function returns.
+    struct ReleasePixels {
+        const std::function<void()> &released;
+        bool done = false;
+        void now()
+        {
+            if (!done && released) {
+                released();
+            }
+            done = true;
+        }
+        ~ReleasePixels() { now(); }
+    } releasePixels{ released };
+
     if (!m_ok || !pixels) {
         return false;
     }
@@ -659,6 +651,7 @@ bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels)
         m_ok = false;
         return false;
     }
+    releasePixels.now();
 
     if (m_filterInitialized) {
         if (av_buffersrc_add_frame_flags(m_bufferSourceContext, m_outputFrame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
@@ -727,9 +720,14 @@ bool SliceEncoder::nvencHardwareFramesRequestedByUser() const
     return m_nvencHardwareFrames;
 }
 
-void SliceEncoder::finish()
+bool SliceEncoder::drain()
 {
-    cleanup();
+    stopWorker();
+    if (m_ok && !m_drained) {
+        m_drained = true;
+        m_ok = flushFilterGraph() && encodeFrame(nullptr) && av_write_trailer(m_formatContext) >= 0;
+    }
+    return m_ok;
 }
 
 bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
@@ -747,7 +745,7 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     if (!encoder.init(filename, width, height, 1)) {
         return false;
     }
-    return encoder.encodeRgbaPixelsNow(bgrPixels);
+    return encoder.encodeRgbaPixelsNow(bgrPixels) && encoder.drain();
 }
 
 bool SliceEncoder::convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, const unsigned char *pixels)
@@ -764,6 +762,16 @@ bool SliceEncoder::convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, co
         return false;
     }
 
+    // sws_scale_frame() makes its own copy of frames that have no buffer reference, which takes
+    // longer than the conversion. This one only refers to the pixels; it does not own them.
+    av_buffer_unref(&tmpFrame->buf[0]);
+    tmpFrame->buf[0] = av_buffer_create(const_cast<std::uint8_t *>(pixels), static_cast<size_t>(ret),
+        [](void *, std::uint8_t *) {}, nullptr, AV_BUFFER_FLAG_READONLY);
+    if (!tmpFrame->buf[0]) {
+        std::fprintf(stderr, "Could not allocate the reference to the frame's pixels\n");
+        return false;
+    }
+
     // Zero-copy vertical flip: point to the last row and use negative line size.
     // This is the original technique and has zero CPU overhead.
     tmpFrame->data[0] += tmpFrame->linesize[0] * (m_height - 1);
@@ -772,6 +780,7 @@ bool SliceEncoder::convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, co
     // sws_scale_frame is a multi-threaded alternative to sws_scale that provides
     // better performance for large frames (4K/8K) by utilizing multiple CPU cores.
     ret = sws_scale_frame(m_swsContext, outFrame, tmpFrame);
+    av_buffer_unref(&tmpFrame->buf[0]);
     if (ret < 0) {
         std::fprintf(stderr, "Failed to convert frame %d: %s\n", m_frameCounter, av_err2str(ret));
         return false;
@@ -1541,12 +1550,12 @@ end:
 void SliceEncoder::startWorker()
 {
     stopWorker();
-    m_workerFatalError = false;
-    m_workerFrameDone = true;
+    m_processedFrames = 0;
     m_workerRunning = true;
     m_workerThread = std::thread(&SliceEncoder::workerLoop, this);
 }
 
+// Returns when all queued frames are encoded.
 void SliceEncoder::stopWorker()
 {
     if (!m_workerThread.joinable()) {
@@ -1559,39 +1568,26 @@ void SliceEncoder::stopWorker()
     }
     m_workerStart.notify_one();
     m_workerThread.join();
-
-    if (m_workerFatalError.load()) {
-        m_ok = false;
-    }
 }
 
 void SliceEncoder::workerLoop()
 {
     while (true) {
-        std::unique_lock<std::mutex> lock(m_workerMutex);
-        m_workerStart.wait(lock, [this]() {
-            return !m_workerRunning || !m_workerFrameDone;
-        });
-
-        if (!m_workerRunning && m_workerFrameDone) {
-            break;
+        QueuedFrame frame;
+        {
+            std::unique_lock<std::mutex> lock(m_workerMutex);
+            m_workerStart.wait(lock, [this]() {
+                return !m_workerRunning || !m_queue.empty();
+            });
+            if (m_queue.empty()) {
+                return;
+            }
+            frame = std::move(m_queue.front());
+            m_queue.pop_front();
         }
-
-        const unsigned char *pixels = m_workerPixels.data();
-        lock.unlock();
-        const bool ok = encodeRgbaPixelsNow(pixels);
-        lock.lock();
-
-        if (!ok) {
-            m_workerFatalError = true;
-        }
-        m_workerFrameDone = true;
-        lock.unlock();
-        m_workerDone.notify_all();
-
-        if (!m_workerRunning) {
-            break;
-        }
+        // After an error the remaining frames are only given back.
+        encodeRgbaPixelsNow(frame.pixels, frame.released);
+        ++m_processedFrames;
     }
 }
 
@@ -1655,13 +1651,7 @@ void SliceEncoder::setupOptionsFromJson(AVDictionary **codecOptions)
 
 void SliceEncoder::cleanup()
 {
-    stopWorker();
-
-    if (m_ok) {
-        flushFilterGraph();
-        encodeFrame(nullptr);
-        av_write_trailer(m_formatContext);
-    }
+    drain();
 
     if (m_frameSizeCapBytes > 0 && m_frameSizeCapFrames > 0) {
         std::fprintf(stderr, "APV frame size cap: %d of %d frames were over %.2f MB at QP %d",
@@ -1733,7 +1723,7 @@ void SliceEncoder::cleanup()
     m_filterInitialized = false;
     m_usingNvencHardwareFrames = false;
     m_usingHardwareFrames = false;
-    m_workerPixels.clear();
+    m_drained = false;
 }
 
 AVCodecID codecIdFromName(std::string codecName)

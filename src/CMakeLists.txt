@@ -56,6 +56,7 @@ set(CSLICE_SOURCE_FILES
     slicetypes.h
     slicewuffs.cpp
     slicewuffs.h
+    worksignal.h
     settings/slicesettings.kcfg
     settings/slicesettings.kcfgc
     jobqueue/jobqueuemodel.cpp

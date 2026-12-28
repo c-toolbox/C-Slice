@@ -27,7 +27,9 @@ extern "C" {
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -70,11 +72,18 @@ public:
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
     bool init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads);
-    bool addRgbaPixels(const unsigned char *pixels);
+    // Queues a frame of tightly packed pixels, bottom row first, and returns at once. The pixels
+    // are not copied: they have to stay valid until released is called, on the encoder's thread.
+    // Returns false when an earlier frame could not be encoded; released is then not called.
+    bool queueFrame(const unsigned char *pixels, std::function<void()> released);
+    // How many of the queued frames the encoder is done with.
+    int processedFrameCount() const;
+    // Encodes everything that is still queued or held back by the encoder and ends the file.
+    // Different encoders can do this at the same time. Returns false when encoding failed.
+    bool drain();
     bool isOk() const;
     bool usingNvencHardwareFrames() const;
     bool nvencHardwareFramesRequestedByUser() const;
-    void finish();
 
     static bool encodeStill(const std::filesystem::path &filename,
         AVCodecID codec,
@@ -84,7 +93,12 @@ public:
         const std::filesystem::path &parameterFile = {});
 
 private:
-    bool encodeRgbaPixelsNow(const unsigned char *pixels);
+    struct QueuedFrame {
+        const unsigned char *pixels = nullptr;
+        std::function<void()> released;
+    };
+
+    bool encodeRgbaPixelsNow(const unsigned char *pixels, const std::function<void()> &released = {});
     bool drainFilterGraph();
     bool flushFilterGraph();
     bool convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, const unsigned char *pixels);
@@ -162,8 +176,8 @@ private:
     int m_constantQuality = -1;
     int m_encodingBitDepth = 8;
     AVPixelFormat m_inputPixelFormat = AV_PIX_FMT_RGBA;
-    int m_inputBytesPerPixel = 4;
-    bool m_ok = false;
+    // Written by the encoder's thread, read by the render thread.
+    std::atomic_bool m_ok{false};
     bool m_filterInitialized = false;
     bool m_useDropFrame = false;
     int m_dropFrameCounter = 0;
@@ -171,11 +185,10 @@ private:
     std::thread m_workerThread;
     std::mutex m_workerMutex;
     std::condition_variable m_workerStart;
-    std::condition_variable m_workerDone;
-    std::vector<unsigned char> m_workerPixels;
+    std::deque<QueuedFrame> m_queue;
     bool m_workerRunning = false;
-    bool m_workerFrameDone = true;
-    std::atomic_bool m_workerFatalError{false};
+    std::atomic_int m_processedFrames{0};
+    bool m_drained = false;
 };
 
 // The APV tile widths in pixels offered besides "auto", smallest first. vulkanEncoder is

@@ -16,6 +16,7 @@
 #include "slicewuffs.h"
 #include "utils/imagesequenceutils.h"
 #include "utils/pathstrings.h"
+#include "worksignal.h"
 
 #include <sgct/opengl.h>
 #include <sgct/sgct.h>
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -172,6 +174,12 @@ struct WindowEncoding {
 std::vector<WindowEncoding> windowEncodings;
 // True when at least one requested output encodes a movie (as opposed to still images).
 bool movieOutput = true;
+// Wakes the render thread when an image is loaded or an encoder has freed a readback slot.
+CSlice::WorkSignal workSignal;
+// Whether the loader notifies workSignal, so that the render thread can sleep between frames.
+bool loaderSignalsWork = false;
+// Frames whose source textures were given back to the loader.
+int releasedFrames = 0;
 std::vector<CSlice::SliceRenderer::WarpWindowConfig> warpWindowConfigs;
 
 // ---------------------------------------------------------------------------------------
@@ -190,7 +198,6 @@ enum class Phase : int {
     WaitingForFrame,
     WaitingForReadbackSlot,
     Capturing,
-    BlockedOnEncoder,
     Paused,
     Finishing
 };
@@ -224,7 +231,6 @@ const char *phaseName(Phase value)
     case Phase::WaitingForFrame: return "waiting for input frame from loader";
     case Phase::WaitingForReadbackSlot: return "waiting for a free readback slot";
     case Phase::Capturing: return "capturing/encoding";
-    case Phase::BlockedOnEncoder: return "blocked waiting for encoder to accept frames";
     case Phase::Paused: return "paused";
     case Phase::Finishing: return "finishing";
     }
@@ -342,6 +348,7 @@ void stop()
 } // namespace diagnostics
 
 bool movieReadbackQueueFull();
+int encodedMovieFrameCount();
 CSlice::SliceSourceOptions sourceOptions(const std::string &path,
                                                  std::string identifier,
                                                  bool validateSequenceFrames = true);
@@ -1226,12 +1233,17 @@ void preSync()
     }
 }
 
+bool pumpMovieOutputs(bool block = false);
+bool prepareNextFrame();
+
 void postSyncPreDraw()
 {
     if (sliceLoader && loaderPauseApplied != pauseRequested.load()) {
         loaderPauseApplied = pauseRequested.load();
         sliceLoader->setPaused(loaderPauseApplied);
         if (!loaderPauseApplied) {
+            // The loader may reuse all textures afterwards.
+            pumpMovieOutputs(true);
             currentFrameIndex = frameIndexForRenderedFrame(job, capturedFrames);
             sliceLoader->resetLoadingFromFrame(currentFrameIndex);
         }
@@ -1254,16 +1266,37 @@ void postSyncPreDraw()
         return;
     }
 
+    // SGCT draws and swaps all windows after every call. Doing that while there is nothing new to
+    // draw takes time from the work that is waited for, so sleep here until the next frame is
+    // ready. Return now and then so that SGCT can handle window events.
+    constexpr auto maxWait = std::chrono::milliseconds(100);
+    // The loader and the encoders wake this thread, but the GPU does not.
+    constexpr auto pollInterval = std::chrono::milliseconds(2);
+    const auto returnAt = std::chrono::steady_clock::now() + maxWait;
+    while (!prepareNextFrame() && loaderSignalsWork && !pauseRequested && !receivedTerminate &&
+           std::chrono::steady_clock::now() < returnAt) {
+        workSignal.wait(pollInterval);
+    }
+}
+
+// Sets shouldCapture when the next frame can be drawn and captured. Returns false when that has
+// to wait for the loader, the GPU or an encoder.
+bool prepareNextFrame()
+{
+    shouldCapture = false;
+    if (movieOutput && !pumpMovieOutputs()) {
+        return true; // postDraw() handles the error
+    }
+
     if (capturedFrames >= totalFrames && renderedFrames >= totalFrames) {
         std::cout << "All done\n" << std::flush;
         sgct::Engine::instance().terminate();
-        return;
+        return true;
     }
 
     if (capturedFrames >= totalFrames) {
-        shouldCapture = false;
         reportProgress(false);
-        return;
+        return false;
     }
 
     currentFrameIndex = frameIndexForRenderedFrame(job, capturedFrames);
@@ -1288,20 +1321,19 @@ void postSyncPreDraw()
 
     if (!frameReady || (loadedFrameIndex > 0 && loadedFrameIndex != currentFrameIndex)) {
         diagnostics::setPhase(diagnostics::Phase::WaitingForFrame);
-        shouldCapture = false;
         reportProgress(false);
-        return;
+        return false;
     }
 
     if (movieOutput && !job.noReadback && movieReadbackQueueFull()) {
         diagnostics::setPhase(diagnostics::Phase::WaitingForReadbackSlot);
-        shouldCapture = false;
         reportProgress(false);
-        return;
+        return false;
     }
 
     diagnostics::setPhase(diagnostics::Phase::Capturing);
     shouldCapture = true;
+    return true;
 }
 
 void draw(const sgct::RenderData &data)
@@ -1400,26 +1432,30 @@ bool verifySliceInputs()
     return ok;
 }
 
-bool pumpMovieOutputs(bool &submittedFrame, bool block)
+// Hands the frames that have arrived from the GPU to the encoders. With block it waits for all
+// that were started. Returns false when an encoder failed.
+bool pumpMovieOutputs(bool block)
 {
-    submittedFrame = false;
-    const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
-    bool anySubmitted = false;
-    for (std::size_t i = 0; i < windowOutputs.size() && i < windows.size(); ++i) {
+    bool ok = true;
+    int readBackFrames = capturedFrames;
+    for (std::size_t i = 0; i < windowOutputs.size(); ++i) {
         CSlice::SliceCaptureOutput &output = windowOutputs[i];
-        if (!output.active()) {
+        if (!output.active() || !windowEncodings[i].movie) {
             continue;
         }
-        bool outputSubmitted = false;
-        if (!output.pump(*windows[i], block, outputSubmitted)) {
-            return false;
-        }
-        if (outputSubmitted) {
-            anySubmitted = true;
-        }
+        ok = output.pump(block) && ok;
+        readBackFrames = std::min(readBackFrames, output.readBackFrameCount());
     }
-    submittedFrame = anySubmitted;
-    return true;
+
+    // The GPU has drawn these frames, so their textures can take new images.
+    if (sliceLoader && readBackFrames > releasedFrames) {
+        releasedFrames = readBackFrames;
+        sliceLoader->releaseFrame(frameIndexForRenderedFrame(job, releasedFrames - 1));
+    }
+    if (ok && movieOutput && !job.noEncode && !job.noReadback) {
+        renderedFrames = std::min(encodedMovieFrameCount(), totalFrames);
+    }
+    return ok;
 }
 
 bool movieReadbackQueueFull()
@@ -1456,23 +1492,7 @@ void postDraw()
         sliceLoader->uploadPendingTextures(currentFrameIndex, false);
     }
 
-    bool fatalEncodingError = false;
-    if (movieOutput) {
-        while (true) {
-            bool submittedFrame = false;
-            if (!pumpMovieOutputs(submittedFrame, false)) {
-                fatalEncodingError = true;
-                break;
-            }
-            if (!submittedFrame) {
-                break;
-            }
-            if (!job.noEncode) {
-                renderedFrames = std::min(encodedMovieFrameCount(), totalFrames);
-            }
-        }
-    }
-
+    bool fatalEncodingError = movieOutput && !pumpMovieOutputs();
     if (fatalEncodingError) {
         reportProgress(true);
         receivedTerminate = true;
@@ -1517,22 +1537,6 @@ void postDraw()
     }
 
     const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
-    while (!fatalEncodingError && movieOutput && movieReadbackQueueFull()) {
-        diagnostics::setPhase(diagnostics::Phase::BlockedOnEncoder);
-        bool submittedFrame = false;
-        if (!pumpMovieOutputs(submittedFrame, true)) {
-            fatalEncodingError = true;
-            break;
-        }
-        if (!submittedFrame) {
-            fatalEncodingError = true;
-            break;
-        }
-        if (!job.noEncode) {
-            renderedFrames = std::min(encodedMovieFrameCount(), totalFrames);
-        }
-    }
-
     int activeOutputCount = 0;
     int capturedOutputCount = 0;
     for (size_t i = 0; !fatalEncodingError && i < windows.size() && i < windowOutputs.size(); ++i) {
@@ -1544,8 +1548,8 @@ void postDraw()
 
         const WindowEncoding &windowEncoding = windowEncodings[i];
         if (windowEncoding.movie) {
-            if (!output.blitReadback(*windows[i], currentFrameIndex, capturedFrames)) {
-                std::cerr << std::format("Failed to blit and queue movie readback for window {} source frame {}\n", i, currentFrameIndex);
+            if (!output.startReadback(*windows[i], capturedFrames)) {
+                std::cerr << std::format("Failed to queue movie readback for window {} source frame {}\n", i, currentFrameIndex);
                 fatalEncodingError = true;
                 continue;
             }
@@ -1581,11 +1585,11 @@ void postDraw()
     }
 
     if (!fatalEncodingError) {
-        if (sliceLoader) {
-            sliceLoader->releaseFrame(currentFrameIndex);
-        }
         capturedFrames = std::min(capturedFrames + 1, totalFrames);
         if (!movieOutput) {
+            if (sliceLoader) {
+                sliceLoader->releaseFrame(currentFrameIndex);
+            }
             renderedFrames = capturedFrames;
         }
         else if (job.noEncode) {
@@ -1607,13 +1611,22 @@ void postDraw()
 void cleanup()
 {
     diagnostics::setPhase(diagnostics::Phase::Finishing);
-    const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
-    for (size_t i = 0; i < windowOutputs.size() && i < windows.size(); ++i) {
-        if (movieOutput && windowOutputs[i].active() && !windowOutputs[i].finish(*windows[i])) {
-            receivedTerminate = true;
-        }
-        windowOutputs[i].cleanup();
+    if (movieOutput && !pumpMovieOutputs(true)) {
+        receivedTerminate = true;
     }
+    {
+        // Encoders hold frames back until the end of the movie. Let them all finish at once.
+        std::vector<std::future<bool>> movies;
+        for (CSlice::SliceCaptureOutput &output : windowOutputs) {
+            movies.push_back(std::async(std::launch::async, [&output]() { return output.finishMovie(); }));
+        }
+        for (std::future<bool> &movie : movies) {
+            if (!movie.get()) {
+                receivedTerminate = true;
+            }
+        }
+    }
+    sgct::Window::makeSharedContextCurrent();
     windowOutputs.clear();
 
     // The watchdog reads the loader, so it must stop before the loader is destroyed.
@@ -1714,6 +1727,7 @@ bool prepareSliceLoader()
         }
     }
 
+    loaderSignalsWork = sliceLoader->setWorkSignal(&workSignal);
     sliceLoader->startLoading();
     diagnostics::start();
     std::cout << std::format("{} loader using {} worker thread-owned texture slot(s), requested {}\n",
@@ -1777,7 +1791,8 @@ void initializeEncoders()
             outputPath,
             GL_BGR,
             3,
-            job.captureGpuSlots
+            job.captureGpuSlots,
+            &workSignal
         );
         if (output.outputPath().has_parent_path()) {
             std::filesystem::create_directories(output.outputPath().parent_path());
@@ -1871,6 +1886,7 @@ int CSlice::Node::run(int argc, char **argv)
     totalFrames = expectedFrameCount(job);
     capturedFrames = 0;
     renderedFrames = 0;
+    releasedFrames = 0;
     lastReportedLoadedFrames = -1;
     lastReportedRenderedFrames = -1;
     lastProgressReportTime = -1.0;
