@@ -34,6 +34,13 @@ struct Image {
     PixelDataFormat format = PixelDataFormat::Rgb8;
     std::vector<unsigned char> pixels;
 
+    // Memory of the caller, e.g. a mapped GPU buffer, that the image is decoded into instead of
+    // `pixels` when it is large enough. The decoder only writes to it.
+    unsigned char* destination = nullptr;
+    std::size_t destinationBytes = 0;
+    // Whether the last decoded image is in `destination`.
+    bool inDestination = false;
+
     std::size_t bytesPerPixel() const;
     std::size_t byteSize() const;
 };
