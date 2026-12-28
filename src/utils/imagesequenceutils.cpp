@@ -9,6 +9,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QSet>
 
 #include <algorithm>
@@ -172,6 +173,8 @@ std::vector<ImageSequenceFrameInfo> ImageSequenceUtils::collectImageSequenceFram
 
     std::vector<ImageSequenceFrameInfo> frames;
     frames.reserve(static_cast<std::size_t>(entries.size()));
+    QHash<int, std::size_t> positions; // of the frame indices in `frames`
+    positions.reserve(entries.size());
     int indexedFiles = 0;
     for (const QFileInfo &entry : entries) {
         if (entry.suffix().compare(suffix, Qt::CaseInsensitive) != 0) {
@@ -199,12 +202,13 @@ std::vector<ImageSequenceFrameInfo> ImageSequenceUtils::collectImageSequenceFram
         candidate.digitCount = digits.size();
         candidate.path = entry.absoluteFilePath();
 
-        auto existing = std::ranges::find(frames, frameIndex, &ImageSequenceFrameInfo::frameIndex);
-        if (existing == frames.end()) {
+        const auto position = positions.constFind(frameIndex);
+        if (position == positions.cend()) {
+            positions.insert(frameIndex, frames.size());
             frames.push_back(std::move(candidate));
         }
-        else if (isPreferredDuplicate(candidate, *existing, selected.absoluteFilePath(), pattern.digitCount)) {
-            *existing = std::move(candidate);
+        else if (isPreferredDuplicate(candidate, frames[*position], selected.absoluteFilePath(), pattern.digitCount)) {
+            frames[*position] = std::move(candidate);
         }
 
         ++indexedFiles;
