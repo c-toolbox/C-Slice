@@ -6,6 +6,7 @@
  */
 
 #include "sliceimageloader.h"
+#include "worksignal.h"
 
 #include "utils/imagesequenceutils.h"
 #include "utils/pathstrings.h"
@@ -136,6 +137,12 @@ void SliceImageLoader::configureBudgets(int loadingThreadCount)
     m_effectiveLoadingThreadCount = m_loadingThreadCount;
 }
 
+bool SliceImageLoader::setWorkSignal(WorkSignal *signal)
+{
+    m_workSignal = signal;
+    return true;
+}
+
 bool SliceImageLoader::addSource(const SourceOptions &sourceOptions,
                             const RenderOptions &renderOptions,
                             std::string *errorMessage)
@@ -233,17 +240,15 @@ void SliceImageLoader::resetLoadingFromFrame(int frameIndex)
                 clearFrameStateLocked(frame);
             }
         }
+        for (FrameTexture &texture : m_textures) {
+            texture.assigned = false;
+        }
     }
 
     for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
         std::lock_guard slotLock(slot->mutex);
-        if (slot->state == LoaderSlotState::DecodeQueued || slot->state == LoaderSlotState::Decoded || slot->state == LoaderSlotState::Failed) {
+        if (slot->state == LoaderSlotState::DecodeQueued || slot->state == LoaderSlotState::Decoded) {
             slot->state = LoaderSlotState::Idle;
-            slot->uploadBufferIndex = -1;
-            for (DecodeBuffer &buffer : slot->buffers) {
-                buffer.state = DecodeBuffer::State::Empty;
-                buffer.error.clear();
-            }
         }
     }
 
@@ -274,7 +279,8 @@ void SliceImageLoader::uploadPendingTextures(int frameIndex, bool forceCurrentFr
         }
     }
 
-    uploadDecodedSlots(frameIndex, forceCurrentFrame);
+    (void)forceCurrentFrame;
+    uploadDecodedSlots(frameIndex);
     scheduleFrames();
 }
 
@@ -298,7 +304,9 @@ bool SliceImageLoader::showFrame(int frameIndex, bool allowFailedFrames)
         m_currentFrameIndex = frameIndex;
         if (const std::optional<std::size_t> sequenceIndex = sequenceIndexForFrameLocked(frameIndex)) {
             m_currentFrameSequenceIndex = *sequenceIndex;
-            m_nextScheduleSequenceIndex = std::max(m_nextScheduleSequenceIndex, *sequenceIndex + 1u);
+            // Not the frame after it: with few loader threads, the image for the other eye may not
+            // have been scheduled yet.
+            m_nextScheduleSequenceIndex = std::max(m_nextScheduleSequenceIndex, *sequenceIndex);
         }
 
         for (std::size_t sourceIndex = 0; sourceIndex < m_sources.size(); ++sourceIndex) {
@@ -314,8 +322,8 @@ bool SliceImageLoader::showFrame(int frameIndex, bool allowFailedFrames)
                 continue;
             }
 
-            const LoaderSlot *owner = textureOwnerLocked(sourceIndex, frame->sequenceIndex, frame->textureId);
-            if (frame->failed || !frame->uploaded || frame->textureId == 0 || !owner) {
+            const FrameTexture *texture = textureOfFrameLocked(sourceIndex, *frame);
+            if (frame->failed || !frame->uploaded || !texture) {
                 frame->uploaded = false;
                 frame->textureId = 0;
                 allReady = false;
@@ -323,9 +331,9 @@ bool SliceImageLoader::showFrame(int frameIndex, bool allowFailedFrames)
             }
 
             applyRenderOptions(source.currentLayer, source.renderOptions);
-            source.currentLayer.textureId = frame->textureId;
-            source.currentLayer.width = owner->width;
-            source.currentLayer.height = owner->height;
+            source.currentLayer.textureId = texture->id;
+            source.currentLayer.width = texture->width;
+            source.currentLayer.height = texture->height;
             source.currentLayer.textureReady = true;
         }
     }
@@ -350,17 +358,21 @@ void SliceImageLoader::cleanup()
     stopWorkers();
 
     for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
-        if (slot->pbo != 0) {
-            glDeleteBuffers(1, &slot->pbo);
-            slot->pbo = 0;
+        if (slot->uploadFence) {
+            glDeleteSync(slot->uploadFence);
+            slot->uploadFence = nullptr;
         }
-        if (slot->textureId != 0) {
-            glDeleteTextures(1, &slot->textureId);
-            slot->textureId = 0;
+        if (slot->pbo != 0) {
+            glDeleteBuffers(1, &slot->pbo); // also unmaps it
+            slot->pbo = 0;
         }
     }
 
     std::lock_guard lock(m_mutex);
+    for (const FrameTexture &texture : m_textures) {
+        glDeleteTextures(1, &texture.id);
+    }
+    m_textures.clear();
     m_loaderSlots.clear();
     m_sources.clear();
     m_failures.clear();
@@ -492,23 +504,11 @@ std::vector<std::string> SliceImageLoader::stallDiagnostics() const
         case LoaderSlotState::DecodeQueued: return "DecodeQueued";
         case LoaderSlotState::Decoding: return "Decoding";
         case LoaderSlotState::Decoded: return "Decoded(waiting for upload)";
-        case LoaderSlotState::Failed: return "Failed";
+        case LoaderSlotState::Uploading: return "Uploading";
         case LoaderSlotState::Stopping: return "Stopping";
         }
         return "?";
     };
-    const auto bufferStateName = [](DecodeBuffer::State state) {
-        switch (state) {
-        case DecodeBuffer::State::Empty: return "Empty";
-        case DecodeBuffer::State::Decoding: return "Decoding";
-        case DecodeBuffer::State::Decoded: return "Decoded";
-        case DecodeBuffer::State::Uploading: return "Uploading";
-        case DecodeBuffer::State::Uploaded: return "Uploaded";
-        case DecodeBuffer::State::Failed: return "Failed";
-        }
-        return "?";
-    };
-
     std::vector<std::string> lines;
     std::lock_guard lock(m_mutex);
     lines.push_back(std::format("LoaderState currentFrame {} currentSeq {} nextScheduleSeq {} releasedSeq {} paused {} stopping {} slots {}",
@@ -538,24 +538,25 @@ std::vector<std::string> SliceImageLoader::stallDiagnostics() const
     for (std::size_t i = 0; i < m_loaderSlots.size(); ++i) {
         const LoaderSlot &slot = *m_loaderSlots[i];
         std::lock_guard slotLock(slot.mutex);
-        std::string buffers;
-        for (const DecodeBuffer &buffer : slot.buffers) {
-            buffers += std::format(" [{} src {} frame {} {}]",
-                bufferStateName(buffer.state),
-                buffer.sourceIndex,
-                buffer.frameIndex,
-                buffer.path.empty() ? std::string("-") : pathToUtf8(buffer.path.filename()));
-        }
-        lines.push_back(std::format("LoaderSlot {} {} for {:.1f}s decodes {} texture {}{}",
+        lines.push_back(std::format("LoaderSlot {} {} for {:.1f}s decodes {} | image src {} frame {} {}",
             i,
             slotStateName(slot.state),
             std::chrono::duration<double>(now - slot.stateSince).count(),
             slot.completedDecodes,
-            slot.textureAssigned ? std::format("src {} frame {}", slot.textureSourceIndex, slot.textureFrameIndex) : std::string("free"),
-            buffers));
+            slot.buffer.sourceIndex,
+            slot.buffer.frameIndex,
+            slot.buffer.path.empty() ? std::string("-") : pathToUtf8(slot.buffer.path.filename())));
+    }
+    for (std::size_t i = 0; i < m_textures.size(); ++i) {
+        const FrameTexture &texture = m_textures[i];
+        lines.push_back(std::format("LoaderTexture {} {} {}",
+            i,
+            textureInUseLocked(texture) ? "in use" : "free",
+            texture.assigned ? std::format("src {} frame {}", texture.sourceIndex, texture.frameIndex) : std::string("-")));
     }
     return lines;
 }
+
 void SliceImageLoader::applyRenderOptions(SliceLayer &layer, const RenderOptions &options)
 {
     layer.gridMode = options.gridMode;
@@ -899,7 +900,7 @@ std::vector<std::string> SliceImageLoader::cancelHungReads(double timeoutSeconds
         }
         slot.ioCancelled = true;
         slot.lastCancelAt = now;
-        const DecodeBuffer &buffer = slot.buffers[1 - slot.decodeBufferIndex];
+        const DecodeBuffer &buffer = slot.buffer;
         lines.push_back(std::format("ReadTimeout worker {} frame {} blocked {:.0f}s, cancelled read of {}",
             i,
             buffer.frameIndex,
@@ -929,16 +930,9 @@ void SliceImageLoader::scheduleFramesLocked()
 
     for (std::size_t slotIndex = 0; slotIndex < m_loaderSlots.size(); ++slotIndex) {
         LoaderSlot &slot = *m_loaderSlots[slotIndex];
-        int bufferIndex = 0;
         {
             std::lock_guard slotLock(slot.mutex);
             if (slot.state != LoaderSlotState::Idle) {
-                continue;
-            }
-
-            bufferIndex = slot.decodeBufferIndex;
-            const DecodeBuffer &buffer = slot.buffers[bufferIndex];
-            if (buffer.state != DecodeBuffer::State::Empty && buffer.state != DecodeBuffer::State::Uploaded && buffer.state != DecodeBuffer::State::Failed) {
                 continue;
             }
         }
@@ -954,23 +948,20 @@ void SliceImageLoader::scheduleFramesLocked()
             continue;
         }
         std::lock_guard slotLock(slot.mutex);
-        if (slot.state != LoaderSlotState::Idle || slot.decodeBufferIndex != bufferIndex) {
+        if (slot.state != LoaderSlotState::Idle) {
             continue;
         }
 
-        DecodeBuffer &buffer = slot.buffers[bufferIndex];
-        buffer = DecodeBuffer{};
+        DecodeBuffer &buffer = slot.buffer;
         buffer.sourceIndex = job->first;
         buffer.sequenceIndex = frame->sequenceIndex;
         buffer.frameIndex = frame->frameIndex;
         buffer.path = frame->path;
-        buffer.state = DecodeBuffer::State::Decoding;
 
         frame->queued = true;
         frame->decoding = true;
         slot.state = LoaderSlotState::DecodeQueued;
         slot.stateSince = std::chrono::steady_clock::now();
-        slot.decodeBufferIndex = 1 - slot.decodeBufferIndex;
     }
 }
 
@@ -987,7 +978,6 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
     } exitFlag{ slot.exited };
 
     while (true) {
-        int bufferIndex = -1;
         {
             std::unique_lock slotLock(slot.mutex);
             slot.workAvailable.wait(slotLock, [&slot]() {
@@ -997,14 +987,12 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
                 return;
             }
 
-            bufferIndex = 1 - slot.decodeBufferIndex;
             slot.state = LoaderSlotState::Decoding;
             slot.stateSince = std::chrono::steady_clock::now();
             slot.ioCancelled = false;
-            slot.buffers[bufferIndex].state = DecodeBuffer::State::Decoding;
         }
 
-        DecodeBuffer &buffer = slot.buffers[bufferIndex];
+        DecodeBuffer &buffer = slot.buffer;
         std::string error;
         bool ok = false;
         bool timedOut = false;
@@ -1132,22 +1120,10 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             if (slot.stopping) {
                 return;
             }
-            buffer.error = errorMessage;
             ++slot.completedDecodes;
             slot.stateSince = std::chrono::steady_clock::now();
-            if (ok) {
-                buffer.state = DecodeBuffer::State::Decoded;
-                slot.uploadBufferIndex = bufferIndex;
-                slot.state = LoaderSlotState::Decoded;
-            }
-            else {
-                // Nothing to upload: return the slot to the pool right away. Previously the
-                // slot stayed in Failed forever, so with "continue on error" every failed
-                // image permanently removed one loader slot until loading stalled.
-                buffer.state = DecodeBuffer::State::Failed;
-                slot.uploadBufferIndex = -1;
-                slot.state = LoaderSlotState::Idle;
-            }
+            // After a failure there is nothing to upload: the slot returns to the pool right away.
+            slot.state = ok ? LoaderSlotState::Decoded : LoaderSlotState::Idle;
         }
 
         {
@@ -1177,7 +1153,9 @@ void SliceImageLoader::workerLoop(std::size_t workerIndex)
             }
         }
 
-        m_frameAvailable.notify_all();
+        if (m_workSignal) {
+            m_workSignal->notify();
+        }
     }
 }
 
@@ -1187,122 +1165,130 @@ void SliceImageLoader::ensureGlResources()
         startWorkers();
     }
 
+    std::lock_guard lock(m_mutex);
+    // One more than the frames in textures, for the frame that is shown until the next is ready.
+    // Textures that are never needed take no memory.
+    const std::size_t textureCount = m_sources.size() * (FramesInTextures + 1);
+    while (m_textures.size() < textureCount) {
+        FrameTexture texture;
+        glGenTextures(1, &texture.id);
+        glBindTexture(GL_TEXTURE_2D, texture.id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        m_textures.push_back(texture);
+    }
+}
+
+void SliceImageLoader::uploadDecodedSlots(int frameIndex)
+{
+    std::vector<LoaderSlot *> decodedSlots;
     for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
-        if (slot->pbo == 0) {
-            glGenBuffers(1, &slot->pbo);
+        std::lock_guard slotLock(slot->mutex);
+        if (slot->state == LoaderSlotState::Uploading && glClientWaitSync(slot->uploadFence, 0, 0) != GL_TIMEOUT_EXPIRED) {
+            slot->state = LoaderSlotState::Idle;
+            slot->stateSince = std::chrono::steady_clock::now();
         }
-        if (slot->textureId == 0) {
-            glGenTextures(1, &slot->textureId);
-            glBindTexture(GL_TEXTURE_2D, slot->textureId);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBindTexture(GL_TEXTURE_2D, 0);
+        if (slot->state == LoaderSlotState::Decoded) {
+            decodedSlots.push_back(slot.get());
         }
+    }
+    std::ranges::sort(decodedSlots, {}, [](const LoaderSlot *slot) { return slot->buffer.sequenceIndex; });
+
+    for (LoaderSlot *slot : decodedSlots) {
+        const DecodeBuffer &buffer = slot->buffer;
+        FrameTexture *texture = nullptr;
+        bool wanted = false;
+        {
+            std::lock_guard lock(m_mutex);
+            const FrameSlot *frame = buffer.sourceIndex < m_sources.size() ? frameForSequenceIndex(m_sources[buffer.sourceIndex], buffer.sequenceIndex) : nullptr;
+            wanted = frame && !frame->uploaded && !frameReleasedLocked(buffer.sequenceIndex);
+            if (wanted) {
+                texture = textureForUploadLocked(buffer.sequenceIndex);
+            }
+        }
+        if (wanted && !texture) {
+            break; // the frames after this one have to wait as well
+        }
+
+        if (texture) {
+            uploadBufferToTexture(*slot, *texture);
+
+            std::lock_guard lock(m_mutex);
+            texture->assigned = true;
+            texture->sourceIndex = buffer.sourceIndex;
+            texture->sequenceIndex = buffer.sequenceIndex;
+            texture->frameIndex = buffer.frameIndex;
+            SourceState &source = m_sources[buffer.sourceIndex];
+            FrameSlot &frame = *frameForSequenceIndex(source, buffer.sequenceIndex);
+            frame.textureId = texture->id;
+            frame.uploaded = true;
+            frame.decoded = true;
+            frame.failed = false;
+            applyRenderOptions(source.currentLayer, source.renderOptions);
+            if (frame.frameIndex == frameIndex || !source.sequence) {
+                source.currentLayer.textureId = texture->id;
+                source.currentLayer.width = texture->width;
+                source.currentLayer.height = texture->height;
+                source.currentLayer.textureReady = true;
+            }
+        }
+
+        std::lock_guard slotLock(slot->mutex);
+        slot->state = texture ? LoaderSlotState::Uploading : LoaderSlotState::Idle;
+        slot->stateSince = std::chrono::steady_clock::now();
     }
 }
 
-void SliceImageLoader::uploadDecodedSlots(int frameIndex, bool forceCurrentFrame)
+// Gives the slot an upload buffer that stays mapped. The worker decodes the images that follow
+// straight into it.
+bool SliceImageLoader::ensureUploadBuffer(LoaderSlot &slot, std::size_t bytes)
 {
-    (void)forceCurrentFrame;
-
-    for (const std::unique_ptr<LoaderSlot> &slotPtr : m_loaderSlots) {
-        LoaderSlot &slot = *slotPtr;
-        int bufferIndex = -1;
-        {
-            std::lock_guard slotLock(slot.mutex);
-            if (slot.state != LoaderSlotState::Decoded || slot.uploadBufferIndex < 0) {
-                continue;
-            }
-            bufferIndex = slot.uploadBufferIndex;
-        }
-
-        DecodeBuffer &buffer = slot.buffers[bufferIndex];
-        {
-            std::lock_guard lock(m_mutex);
-            if (!canOverwriteSlotTextureLocked(slot)) {
-                continue;
-            }
-        }
-
-        {
-            std::lock_guard slotLock(slot.mutex);
-            if (slot.state != LoaderSlotState::Decoded || slot.uploadBufferIndex != bufferIndex) {
-                continue;
-            }
-            slot.buffers[bufferIndex].state = DecodeBuffer::State::Uploading;
-        }
-
-        uploadBufferToTexture(slot, buffer);
-
-        {
-            std::lock_guard lock(m_mutex);
-            if (buffer.sourceIndex < m_sources.size()) {
-                SourceState &source = m_sources[buffer.sourceIndex];
-                FrameSlot *frame = frameForSequenceIndex(source, buffer.sequenceIndex);
-                if (frame) {
-                    slot.textureSourceIndex = buffer.sourceIndex;
-                    slot.textureSequenceIndex = buffer.sequenceIndex;
-                    slot.textureFrameIndex = buffer.frameIndex;
-                    slot.textureAssigned = true;
-                    frame->textureId = slot.textureId;
-                    frame->uploaded = true;
-                    frame->decoded = true;
-                    frame->failed = false;
-                    applyRenderOptions(source.currentLayer, source.renderOptions);
-                    if (frame->frameIndex == frameIndex || !source.sequence) {
-                        source.currentLayer.textureId = slot.textureId;
-                        source.currentLayer.width = buffer.image.width;
-                        source.currentLayer.height = buffer.image.height;
-                        source.currentLayer.textureReady = true;
-                    }
-                }
-            }
-        }
-
-        {
-            std::lock_guard slotLock(slot.mutex);
-            buffer.state = DecodeBuffer::State::Uploaded;
-            slot.uploadBufferIndex = -1;
-            slot.state = LoaderSlotState::Idle;
-            slot.stateSince = std::chrono::steady_clock::now();
-        }
-        slot.workAvailable.notify_all();
-    }
-}
-
-void SliceImageLoader::uploadBufferToTexture(LoaderSlot &slot, DecodeBuffer &buffer)
-{
-    const std::size_t bytes = buffer.image.byteSize();
-    if (bytes == 0 || buffer.image.pixels.empty()) {
-        return;
+    if (slot.pboBytes >= bytes) {
+        return true;
     }
 
-    const GlPixelFormat pixelFormat = glPixelFormat(buffer.image.format);
+    if (slot.pbo != 0) {
+        glDeleteBuffers(1, &slot.pbo);
+    }
+    constexpr GLbitfield access = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+    glGenBuffers(1, &slot.pbo);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, slot.pbo);
-    if (slot.pboBytes != bytes) {
-        glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
-        slot.pboBytes = bytes;
-    }
-    else {
-        glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
-    }
+    glBufferStorage(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, access | GL_CLIENT_STORAGE_BIT);
+    slot.pboMemory = static_cast<unsigned char *>(glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes), access));
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    slot.pboBytes = slot.pboMemory ? bytes : 0;
+    slot.buffer.image.destination = slot.pboMemory;
+    slot.buffer.image.destinationBytes = slot.pboBytes;
+    return slot.pboMemory != nullptr;
+}
 
-    void *mapped = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER,
-        0,
-        static_cast<GLsizeiptr>(bytes),
-        GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-    if (mapped) {
-        std::memcpy(mapped, buffer.image.pixels.data(), bytes);
-        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-    }
+void SliceImageLoader::uploadBufferToTexture(LoaderSlot &slot, FrameTexture &texture)
+{
+    DecodeBuffer &buffer = slot.buffer;
+    const std::size_t bytes = buffer.image.byteSize();
+    const GlPixelFormat pixelFormat = glPixelFormat(buffer.image.format);
 
-    glBindTexture(GL_TEXTURE_2D, slot.textureId);
+    const void *pixels = nullptr; // the start of the upload buffer
+    if (!buffer.image.inDestination) {
+        // The first image of this slot, or one that is larger than those before it.
+        if (ensureUploadBuffer(slot, bytes)) {
+            std::memcpy(slot.pboMemory, buffer.image.pixels.data(), bytes);
+            std::vector<unsigned char>().swap(buffer.image.pixels);
+        }
+        else {
+            pixels = buffer.image.pixels.data();
+        }
+    }
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixels ? 0 : slot.pbo);
+
+    glBindTexture(GL_TEXTURE_2D, texture.id);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (slot.textureWidth != buffer.image.width ||
-        slot.textureHeight != buffer.image.height ||
-        slot.textureFormat != buffer.image.format) {
+    if (texture.width != buffer.image.width ||
+        texture.height != buffer.image.height ||
+        texture.format != buffer.image.format) {
         glTexImage2D(GL_TEXTURE_2D,
             0,
             pixelFormat.internalFormat,
@@ -1312,9 +1298,9 @@ void SliceImageLoader::uploadBufferToTexture(LoaderSlot &slot, DecodeBuffer &buf
             pixelFormat.format,
             GL_UNSIGNED_BYTE,
             nullptr);
-        slot.textureWidth = buffer.image.width;
-        slot.textureHeight = buffer.image.height;
-        slot.textureFormat = buffer.image.format;
+        texture.width = buffer.image.width;
+        texture.height = buffer.image.height;
+        texture.format = buffer.image.format;
     }
 
     glTexSubImage2D(GL_TEXTURE_2D,
@@ -1325,13 +1311,15 @@ void SliceImageLoader::uploadBufferToTexture(LoaderSlot &slot, DecodeBuffer &buf
         buffer.image.height,
         pixelFormat.format,
         GL_UNSIGNED_BYTE,
-        nullptr);
+        pixels);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
-    slot.width = buffer.image.width;
-    slot.height = buffer.image.height;
-    slot.format = buffer.image.format;
+    if (slot.uploadFence) {
+        glDeleteSync(slot.uploadFence);
+    }
+    slot.uploadFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
 }
 
 void SliceImageLoader::clearFrameStateLocked(FrameSlot &frame)
@@ -1346,37 +1334,43 @@ void SliceImageLoader::clearFrameStateLocked(FrameSlot &frame)
     frame.error.clear();
 }
 
-const SliceImageLoader::LoaderSlot* SliceImageLoader::textureOwnerLocked(std::size_t sourceIndex, std::size_t sequenceIndex, unsigned int textureId) const
+const SliceImageLoader::FrameTexture* SliceImageLoader::textureOfFrameLocked(std::size_t sourceIndex, const FrameSlot &frame) const
 {
-    if (textureId == 0) {
+    if (frame.textureId == 0) {
         return nullptr;
     }
 
-    for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
-        if (slot->textureAssigned &&
-            slot->textureId == textureId &&
-            slot->textureSourceIndex == sourceIndex &&
-            slot->textureSequenceIndex == sequenceIndex) {
-            return slot.get();
-        }
-    }
-    return nullptr;
+    const auto it = std::ranges::find_if(m_textures, [&](const FrameTexture &texture) {
+        return texture.assigned && texture.id == frame.textureId &&
+            texture.sourceIndex == sourceIndex && texture.sequenceIndex == frame.sequenceIndex;
+    });
+    return it == m_textures.end() ? nullptr : &*it;
 }
 
-bool SliceImageLoader::frameTextureIsCurrentLocked(std::size_t sourceIndex, const FrameSlot &frame) const
+bool SliceImageLoader::frameReleasedLocked(std::size_t sequenceIndex) const
 {
-    return textureOwnerLocked(sourceIndex, frame.sequenceIndex, frame.textureId) != nullptr;
+    return m_releasedFrameSequenceIndex && sequenceIndex <= *m_releasedFrameSequenceIndex;
 }
 
-bool SliceImageLoader::canOverwriteSlotTextureLocked(const LoaderSlot &slot) const
+bool SliceImageLoader::textureInUseLocked(const FrameTexture &texture) const
 {
-    if (!slot.textureAssigned) {
-        return true;
+    // What is shown stays, in case the next frame can not be loaded.
+    const bool shown = std::ranges::any_of(m_sources, [&texture](const SourceState &source) {
+        return source.currentLayer.textureId == texture.id;
+    });
+    return shown || (texture.assigned && !frameReleasedLocked(texture.sequenceIndex));
+}
+
+// Returns null when the image has to wait for the GPU to finish earlier frames. Only the next few
+// frames get a texture, so that there is always one left for the images that are needed first.
+SliceImageLoader::FrameTexture* SliceImageLoader::textureForUploadLocked(std::size_t sequenceIndex)
+{
+    const std::size_t firstFrame = m_releasedFrameSequenceIndex ? *m_releasedFrameSequenceIndex + 1u : 0u;
+    if (sequenceIndex >= firstFrame + FramesInTextures) {
+        return nullptr;
     }
-    if (m_releasedFrameSequenceIndex && slot.textureSequenceIndex <= *m_releasedFrameSequenceIndex) {
-        return true;
-    }
-    return false;
+    const auto it = std::ranges::find_if(m_textures, [this](const FrameTexture &texture) { return !textureInUseLocked(texture); });
+    return it == m_textures.end() ? nullptr : &*it;
 }
 
 SliceImageLoader::FrameSlot* SliceImageLoader::pendingFrameForSequenceIndex(SourceState &source, std::size_t sourceIndex, std::size_t sequenceIndex) const
@@ -1385,7 +1379,7 @@ SliceImageLoader::FrameSlot* SliceImageLoader::pendingFrameForSequenceIndex(Sour
     if (!frame || frame->failed || frame->queued || frame->decoding) {
         return nullptr;
     }
-    if ((frame->decoded || frame->uploaded) && frameTextureIsCurrentLocked(sourceIndex, *frame)) {
+    if ((frame->decoded || frame->uploaded) && textureOfFrameLocked(sourceIndex, *frame)) {
         return nullptr;
     }
     if (frameHasPendingSlotLocked(sourceIndex, sequenceIndex)) {
@@ -1401,28 +1395,10 @@ void SliceImageLoader::releaseFramesUpToSequenceIndexLocked(std::size_t sequence
     }
     m_releasedFrameSequenceIndex = sequenceIndex;
 
-    for (std::size_t sourceIndex = 0; sourceIndex < m_sources.size(); ++sourceIndex) {
-        SourceState &source = m_sources[sourceIndex];
-        for (auto frameIt = source.frames.begin(); frameIt != source.frames.end();) {
-            FrameSlot &frame = *frameIt;
-            if (frame.sequenceIndex <= sequenceIndex && frame.frameIndex != m_currentFrameIndex) {
-                if (frame.textureId != 0) {
-                    for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
-                        if (slot->textureAssigned &&
-                            slot->textureId == frame.textureId &&
-                            slot->textureSourceIndex == sourceIndex &&
-                            slot->textureSequenceIndex == frame.sequenceIndex) {
-                            slot->textureAssigned = false;
-                            break;
-                        }
-                    }
-                }
-                frameIt = source.frames.erase(frameIt);
-            }
-            else {
-                ++frameIt;
-            }
-        }
+    for (SourceState &source : m_sources) {
+        std::erase_if(source.frames, [this, sequenceIndex](const FrameSlot &frame) {
+            return frame.sequenceIndex <= sequenceIndex && frame.frameIndex != m_currentFrameIndex;
+        });
     }
 }
 
@@ -1494,14 +1470,11 @@ bool SliceImageLoader::frameHasPendingSlotLocked(std::size_t sourceIndex, std::s
 {
     for (const std::unique_ptr<LoaderSlot> &slot : m_loaderSlots) {
         std::lock_guard slotLock(slot->mutex);
-        for (const DecodeBuffer &buffer : slot->buffers) {
-            if (buffer.sourceIndex == sourceIndex &&
-                buffer.sequenceIndex == sequenceIndex &&
-                buffer.state != DecodeBuffer::State::Empty &&
-                buffer.state != DecodeBuffer::State::Uploaded &&
-                buffer.state != DecodeBuffer::State::Failed) {
-                return true;
-            }
+        const bool pending = slot->state == LoaderSlotState::DecodeQueued ||
+            slot->state == LoaderSlotState::Decoding ||
+            slot->state == LoaderSlotState::Decoded;
+        if (pending && slot->buffer.sourceIndex == sourceIndex && slot->buffer.sequenceIndex == sequenceIndex) {
+            return true;
         }
     }
     return false;

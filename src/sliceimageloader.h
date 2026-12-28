@@ -12,6 +12,8 @@
 
 #include "slicewuffs.h"
 
+#include <sgct/opengl.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -44,6 +46,7 @@ public:
     ~SliceImageLoader() override;
 
     void configureBudgets(int loadingThreadCount) override;
+    bool setWorkSignal(WorkSignal *signal) override;
 
     bool addSource(const SourceOptions &sourceOptions,
                    const RenderOptions &renderOptions,
@@ -107,23 +110,31 @@ private:
         std::string error;
     };
 
-    struct DecodeBuffer {
-        enum class State {
-            Empty,
-            Decoding,
-            Decoded,
-            Uploading,
-            Uploaded,
-            Failed
-        };
+    // A texture that images are uploaded to. The loader slots share a few of them, since the
+    // textures take up far more of the graphics memory than anything else.
+    struct FrameTexture {
+        unsigned int id = 0;
+        int width = 0;
+        int height = 0;
+        Wuffs::Image::PixelDataFormat format = Wuffs::Image::PixelDataFormat::Rgb8;
+        // The image in it.
+        bool assigned = false;
+        std::size_t sourceIndex = 0;
+        std::size_t sequenceIndex = 0;
+        int frameIndex = 0;
+    };
 
+    // How many frames can have their images in textures: one that the GPU still reads back, one
+    // that is drawn and one that is uploaded.
+    static constexpr std::size_t FramesInTextures = 3;
+
+    // The image a loader slot works on.
+    struct DecodeBuffer {
         Wuffs::Image image;
         std::filesystem::path path;
         std::size_t sourceIndex = 0;
         std::size_t sequenceIndex = 0;
         int frameIndex = 0;
-        State state = State::Empty;
-        std::string error;
     };
 
     enum class LoaderSlotState {
@@ -131,7 +142,7 @@ private:
         DecodeQueued,
         Decoding,
         Decoded,
-        Failed,
+        Uploading, // the GPU is reading the upload buffer
         Stopping
     };
 
@@ -140,22 +151,12 @@ private:
         std::condition_variable workAvailable;
         std::thread worker;
         Wuffs::DecodeContext decodeContext;
-        DecodeBuffer buffers[2];
+        DecodeBuffer buffer;
+        // The upload buffer stays mapped, so that the worker decodes straight into it.
         unsigned int pbo = 0;
-        unsigned int textureId = 0;
+        unsigned char *pboMemory = nullptr;
         std::size_t pboBytes = 0;
-        int width = 0;
-        int height = 0;
-        int textureWidth = 0;
-        int textureHeight = 0;
-        Wuffs::Image::PixelDataFormat format = Wuffs::Image::PixelDataFormat::Rgb8;
-        Wuffs::Image::PixelDataFormat textureFormat = Wuffs::Image::PixelDataFormat::Rgb8;
-        std::size_t textureSourceIndex = std::numeric_limits<std::size_t>::max();
-        std::size_t textureSequenceIndex = std::numeric_limits<std::size_t>::max();
-        int textureFrameIndex = 0;
-        bool textureAssigned = false;
-        int decodeBufferIndex = 0;
-        int uploadBufferIndex = -1;
+        GLsync uploadFence = nullptr; // signalled when the GPU has read the upload buffer
         LoaderSlotState state = LoaderSlotState::Idle;
         bool stopping = false;
         // Diagnostics: when the slot entered its current state, and its decode count.
@@ -215,12 +216,14 @@ private:
     void scheduleFramesLocked();
     void workerLoop(std::size_t workerIndex);
     void ensureGlResources();
-    void uploadDecodedSlots(int frameIndex, bool forceCurrentFrame);
-    void uploadBufferToTexture(LoaderSlot &slot, DecodeBuffer &buffer);
+    void uploadDecodedSlots(int frameIndex);
+    void uploadBufferToTexture(LoaderSlot &slot, FrameTexture &texture);
+    static bool ensureUploadBuffer(LoaderSlot &slot, std::size_t bytes);
     void clearFrameStateLocked(FrameSlot &frame);
-    const LoaderSlot* textureOwnerLocked(std::size_t sourceIndex, std::size_t sequenceIndex, unsigned int textureId) const;
-    bool frameTextureIsCurrentLocked(std::size_t sourceIndex, const FrameSlot &frame) const;
-    bool canOverwriteSlotTextureLocked(const LoaderSlot &slot) const;
+    const FrameTexture* textureOfFrameLocked(std::size_t sourceIndex, const FrameSlot &frame) const;
+    bool frameReleasedLocked(std::size_t sequenceIndex) const;
+    bool textureInUseLocked(const FrameTexture &texture) const;
+    FrameTexture* textureForUploadLocked(std::size_t sequenceIndex);
     void releaseFramesUpToSequenceIndexLocked(std::size_t sequenceIndex);
     FrameSlot* pendingFrameForSequenceIndex(SourceState &source, std::size_t sourceIndex, std::size_t sequenceIndex) const;
     FrameSlot* frameForSequenceIndex(SourceState &source, std::size_t sequenceIndex);
@@ -234,8 +237,9 @@ private:
 
     std::vector<SourceState> m_sources;
     std::vector<std::unique_ptr<LoaderSlot>> m_loaderSlots;
+    std::vector<FrameTexture> m_textures;
     mutable std::mutex m_mutex;
-    std::condition_variable m_frameAvailable;
+    WorkSignal *m_workSignal = nullptr;
     std::deque<VerificationError> m_failures;
     bool m_stopping = false;
     bool m_paused = false;
