@@ -1789,6 +1789,7 @@ void initializeEncoders()
 {
     const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
     const std::vector<double> x265Shares = hevcPixelShares("");
+    const std::vector<double> nvencShares = hevcPixelShares("hevc_nvenc");
     windowOutputs.clear();
     windowOutputs.resize(windows.size());
     windowEncodings.clear();
@@ -1864,6 +1865,8 @@ void initializeEncoders()
             const double cpuThreads = std::max(1u, std::thread::hardware_concurrency());
             options.maxEncoderThreads = std::clamp(static_cast<unsigned int>(std::ceil(cpuThreads * share)), 1u, options.maxEncoderThreads);
         }
+        // Several movies keep all encoders of the GPU busy, but a single one only uses one of them.
+        options.nvencSplitPictures = nvencShares[*outputIndex] > 0.5;
         if (const auto metadata = job.outputMetadata.find(identifier); metadata != job.outputMetadata.end()) {
             for (const auto &[key, value] : metadata->second) {
                 std::string resolved = value;

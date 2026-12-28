@@ -69,6 +69,8 @@ public:
     void setNvencHardwareFrames(bool enabled);
     // The CUDA device that NVENC takes its frames from. Implies setNvencHardwareFrames().
     void setNvencDevice(AVBufferRef *device);
+    // Lets two encoders of the GPU work on each half of a large picture (H.265 only).
+    void setNvencSplitPictures(bool enabled);
     void setEncodingBitDepth(int bitDepth);
     // ProRes profile (proxy/lt/standard/hq/4444/4444xq), APV chroma format (422/444) or
     // HAP format (hap/hap_alpha/hap_q). Empty selects the codec's default.
@@ -182,6 +184,7 @@ private:
     int m_frameSizeCapHighestQp = 0;
     std::int64_t m_frameSizeCapLargestBase = 0;
     bool m_nvencHardwareFrames = false;
+    bool m_nvencSplitPictures = false;
     BufferRef m_nvencDevice;
     bool m_usingNvencHardwareFrames = false;
     // True whenever frames are uploaded into m_encoderHardwareFramesContext

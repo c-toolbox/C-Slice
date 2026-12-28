@@ -41,6 +41,8 @@ public:
         bool nvencHardwareFrames = false;
         // The CUDA device that OpenGL runs on, if NVENC should encode straight from its memory.
         AVBufferRef *cudaDevice = nullptr;
+        // Let two of the GPU's encoders work on each picture, if it has them (H.265 only).
+        bool nvencSplitPictures = false;
         int encodingBitDepth = 8;
         std::string codecProfile;
         std::string tileWidth;

@@ -360,6 +360,11 @@ void SliceEncoder::setNvencDevice(AVBufferRef *device)
     m_nvencDevice.reset(device ? av_buffer_ref(device) : nullptr);
 }
 
+void SliceEncoder::setNvencSplitPictures(bool enabled)
+{
+    m_nvencSplitPictures = enabled;
+}
+
 void SliceEncoder::setEncodingBitDepth(int bitDepth)
 {
     // 12-bit is used by APV only; the other codecs treat it as 10-bit.
@@ -1140,6 +1145,11 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
             }
             setCodecOption(codecOptions, "bf", "0");
             setCodecOption(codecOptions, "b_ref_mode", "0");
+            // Smaller pictures are encoded quickly enough by one encoder.
+            constexpr int minHeightToSplit = 2112;
+            if (m_nvencSplitPictures && m_codecContext->codec_id == AV_CODEC_ID_HEVC && m_height >= minHeightToSplit) {
+                setCodecOption(codecOptions, "split_encode_mode", "2");
+            }
         }
         if (std::strcmp(encoderName, "libx265") == 0) {
             if (m_controllerUseOnlyIframes) {

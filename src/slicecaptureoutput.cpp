@@ -69,6 +69,7 @@ bool SliceCaptureOutput::openEncoder(const EncoderOptions& options, AVBufferRef*
     m_encoder->setNvencTune(options.nvencTune);
     m_encoder->setNvencHardwareFrames(options.nvencHardwareFrames);
     m_encoder->setNvencDevice(cudaDevice);
+    m_encoder->setNvencSplitPictures(options.nvencSplitPictures);
     m_encoder->setEncodingBitDepth(options.encodingBitDepth);
     m_encoder->setCodecProfile(options.codecProfile);
     m_encoder->setTileWidth(options.tileWidth);
