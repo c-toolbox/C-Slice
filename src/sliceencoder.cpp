@@ -1145,6 +1145,9 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
             if (m_controllerUseOnlyIframes) {
                 setCodecOption(codecOptions, "x265-params", "keyint=1");
             }
+            // This is the number of frames that x265 encodes at the same time. Let it choose
+            // the number that suits its threads.
+            m_codecContext->thread_count = 0;
             std::string x265Params = std::format("pools={}", numberOfThreads);
             setCodecOption(codecOptions, "x265-params", x265Params);
             std::fprintf(stderr, "x265 params: %s\n", x265Params.c_str());

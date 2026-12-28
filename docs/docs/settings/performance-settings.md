@@ -9,7 +9,7 @@ The **Advanced** section controls how much parallel work C-Slice schedules for l
 
 ## Encoder threads
 
-**Encoder threads** is the maximum encoder thread count per output window. High values can help software codecs, but many selected windows can multiply the total CPU load quickly.
+**Encoder threads** is the maximum encoder thread count per output window. High values can help software codecs, but many selected windows can multiply the total CPU load quickly. Software H.265 outputs share the CPU threads by picture size, so for them this is only an upper limit.
 
 ## Capture GPU slots
 

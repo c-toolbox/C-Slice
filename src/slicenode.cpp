@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1737,9 +1738,60 @@ bool prepareSliceLoader()
     return true;
 }
 
+std::optional<size_t> windowIndexForOutput(const std::string &identifier)
+{
+    const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
+    if (isUnsignedInteger(identifier)) {
+        const int index = toInt(identifier, -1);
+        for (size_t i = 0; i < windows.size(); ++i) {
+            if (windows[i]->id() == index) {
+                return i;
+            }
+        }
+        if (index >= 0 && static_cast<size_t>(index) < windows.size()) {
+            return static_cast<size_t>(index);
+        }
+    }
+    else {
+        for (size_t i = 0; i < windows.size(); ++i) {
+            if (windows[i]->name() == identifier) {
+                return i;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// All H.265 movies that use the same encoder are encoded at the same time and compete for it.
+// Returns the share of the pixels that each window has among them, or 0 for all other windows.
+// hardwareEncoder is empty for x265.
+std::vector<double> hevcPixelShares(std::string_view hardwareEncoder)
+{
+    const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
+    std::vector<double> pixels(windows.size(), 0.0);
+    for (const auto &[identifier, outputPath] : job.outputs) {
+        const EncodingSettings &encoding = encodingForOutput(identifier);
+        const WindowEncoding windowEncoding = resolveWindowEncoding(encoding);
+        const std::optional<size_t> index = windowIndexForOutput(identifier);
+        if (index && windowEncoding.movie && windowEncoding.codec == AV_CODEC_ID_HEVC && hardwareEncoderName(encoding.codec) == hardwareEncoder) {
+            const glm::ivec2 resolution = windows[*index]->framebufferResolution();
+            pixels[*index] = static_cast<double>(resolution.x) * static_cast<double>(resolution.y);
+        }
+    }
+
+    const double totalPixels = std::accumulate(pixels.begin(), pixels.end(), 0.0);
+    if (totalPixels > 0.0) {
+        for (double &share : pixels) {
+            share /= totalPixels;
+        }
+    }
+    return pixels;
+}
+
 void initializeEncoders()
 {
     const std::vector<std::unique_ptr<sgct::Window>> &windows = sgct::Engine::instance().windows();
+    const std::vector<double> x265Shares = hevcPixelShares("");
     windowOutputs.clear();
     windowOutputs.resize(windows.size());
     windowEncodings.clear();
@@ -1753,28 +1805,7 @@ void initializeEncoders()
             continue;
         }
 
-        std::optional<size_t> outputIndex;
-        if (isUnsignedInteger(identifier)) {
-            const int index = toInt(identifier, -1);
-            if (index >= 0 && static_cast<size_t>(index) < windows.size()) {
-                outputIndex = static_cast<size_t>(index);
-            }
-            for (size_t i = 0; i < windows.size(); ++i) {
-                if (windows[i]->id() == index) {
-                    outputIndex = i;
-                    break;
-                }
-            }
-        }
-        else {
-            for (size_t i = 0; i < windows.size(); ++i) {
-                if (windows[i]->name() == identifier) {
-                    outputIndex = i;
-                    break;
-                }
-            }
-        }
-
+        const std::optional<size_t> outputIndex = windowIndexForOutput(identifier);
         if (!outputIndex) {
             std::cerr << std::format("No SGCT window output matches identifier '{}'.\n", identifier);
             continue;
@@ -1832,6 +1863,10 @@ void initializeEncoders()
         options.useOnlyIframes = encoding.useOnlyIframes;
         options.gopSize = encoding.gopSize;
         options.maxEncoderThreads = static_cast<unsigned int>(job.maxEncoderThreads);
+        if (const double share = x265Shares[*outputIndex]; share > 0.0) {
+            const double cpuThreads = std::max(1u, std::thread::hardware_concurrency());
+            options.maxEncoderThreads = std::clamp(static_cast<unsigned int>(std::ceil(cpuThreads * share)), 1u, options.maxEncoderThreads);
+        }
         if (const auto metadata = job.outputMetadata.find(identifier); metadata != job.outputMetadata.end()) {
             for (const auto &[key, value] : metadata->second) {
                 std::string resolved = value;
