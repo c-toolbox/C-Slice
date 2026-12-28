@@ -138,7 +138,7 @@ FFmpeg's APV bitrate setting (`-b:v`) is not used for this: it gives every frame
 
 ## Presets and tune
 
-Software H.264/H.265 exposes FFmpeg/libx preset and tune values. NVENC exposes NVIDIA preset levels and tune modes. Slower presets usually improve compression efficiency but increase encoding time.
+Software H.264/H.265 exposes FFmpeg/libx preset and tune values. NVENC exposes NVIDIA preset levels and tune modes. Slower presets usually improve compression efficiency but increase encoding time. For H.265 on an RTX 5080, **Balanced quality (P5)** is almost three times as fast as **High quality (P6)**, at nearly the same size and quality.
 
 ## Parameter JSON
 
@@ -218,7 +218,7 @@ Every field except `name` is optional. If the encoding uses the codec selected i
 | `tileWidth` | APV tile width in pixels, such as `"128"`, or `"auto"`; the tile height is chosen for the output resolution (see [Codec-specific settings](#codec-specific-settings)). An invalid value is logged and `auto` is used. |
 | `maxBitrateMBps` | Software APV: the data rate cap in MB/s, `0` for none (see [APV max data rate](#apv-max-data-rate)). |
 | `bitDepth` | `8` or `10` for H.264/H.265 and FFV1; `10` or `12` for APV. Other values use the nearest supported depth. |
-| `nvencHardwareFrames` | Use the CUDA hardware-frame input path for NVENC. |
+| `nvencHardwareFrames` | Use CUDA frames for NVENC even when they first have to be read back from OpenGL. When possible, NVENC takes the frames straight from OpenGL without this option. |
 | `useOnlyIframes`, `gopSizeSeconds` | Keyframe control, as in the UI. Ignored by intra-only codecs (ProRes, APV, HAP, FFV1). |
 | `parameterFile` | FFmpeg parameter JSON. A relative path is looked up next to the encoding config first, then in `data`. `""` means no parameter file, even if one is set in the UI. |
 

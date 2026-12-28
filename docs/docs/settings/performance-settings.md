@@ -19,6 +19,8 @@ The **Advanced** section controls how much parallel work C-Slice schedules for l
 
 **Loading threads** controls how many image loading jobs can run in parallel. This applies to image sequence input. **Load Max CPU/RAM %** limits decoded image cache pressure.
 
+Decoding a large image keeps a thread busy for a while: an 8K PNG takes about 0.4 seconds. 8 threads are enough for software H.265. NVENC with a fast preset (P5 or lower) can use 16 or more.
+
 If the machine starts paging memory to disk, reduce loading threads or the memory percentage.
 
 ## Loader GPU slots

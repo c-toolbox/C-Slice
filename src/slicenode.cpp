@@ -1512,7 +1512,7 @@ void postDraw()
 
     if (job.noReadback) {
         if (movieOutput && !job.noEncode && anyActiveNvencOutput()) {
-            std::cerr << "NVENC without OpenGL readback requires OpenGL/CUDA interop, which is not available in this build yet. The CUDA hardware-frame option only accelerates FFmpeg's NVENC input path after readback. Disable Run without readback or Run without encoding.\n";
+            std::cerr << "Encoding without OpenGL readback requires that all outputs use NVENC and get their frames straight from the GPU's memory. Disable Run without readback, or enable Run without encoding.\n";
             fatalEncodingError = true;
         }
         if (fatalEncodingError) {
@@ -1744,6 +1744,7 @@ void initializeEncoders()
     windowOutputs.resize(windows.size());
     windowEncodings.clear();
     windowEncodings.resize(windows.size(), resolveWindowEncoding(job.encoding));
+    CSlice::BufferRef cudaDevice; // all NVENC outputs share it
 
     for (const std::pair<std::string, std::string> &outputSpec : job.outputs) {
         const std::string &identifier = outputSpec.first;
@@ -1817,6 +1818,12 @@ void initializeEncoders()
         options.libxTune = encoding.libxTune;
         options.nvencTune = encoding.nvencTune;
         options.nvencHardwareFrames = encoding.nvencHardwareFrames;
+        if (isNvencEncoderName(options.hardwareEncoderName)) {
+            if (!cudaDevice) {
+                cudaDevice = CSlice::SliceCudaTransfer::createDevice();
+            }
+            options.cudaDevice = cudaDevice.get();
+        }
         options.encodingBitDepth = encoding.encodingBitDepth;
         options.codecProfile = encoding.codecProfile;
         options.tileWidth = encoding.tileWidth;
@@ -1849,8 +1856,11 @@ void initializeEncoders()
             output.setActive(false);
         }
         else if (isNvencEncoderName(options.hardwareEncoderName)) {
-            if (output.usingNvencHardwareFrames()) {
-                std::cout << std::format("NVENC output '{}' using CUDA hardware-frame pipeline. OpenGL readback is still required in this build.\n", identifier) << std::flush;
+            if (output.usingCudaInterop()) {
+                std::cout << std::format("NVENC output '{}' is encoded straight from the GPU's memory.\n", identifier) << std::flush;
+            }
+            else if (output.usingNvencHardwareFrames()) {
+                std::cout << std::format("NVENC output '{}' using CUDA hardware-frame pipeline with OpenGL readback.\n", identifier) << std::flush;
             }
             else if (output.nvencHardwareFramesRequested()) {
                 std::cout << std::format("NVENC output '{}' could not use CUDA hardware-frame pipeline; falling back to software-frame NVENC input with OpenGL readback.\n", identifier) << std::flush;
@@ -1859,6 +1869,13 @@ void initializeEncoders()
                 std::cout << std::format("NVENC output '{}' using software-frame NVENC input with OpenGL readback.\n", identifier) << std::flush;
             }
         }
+    }
+
+    // Frames that NVENC takes straight from the GPU's memory are encoded without a readback anyway.
+    if (job.noReadback && !job.noEncode && std::ranges::all_of(windowOutputs, [](const CSlice::SliceCaptureOutput &output) {
+            return !output.active() || output.usingCudaInterop();
+        })) {
+        job.noReadback = false;
     }
 }
 

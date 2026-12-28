@@ -8,7 +8,9 @@
 #ifndef CSLICE_SPLITCAPTUREOUTPUT_H
 #define CSLICE_SPLITCAPTUREOUTPUT_H
 
+#include "slicecudatransfer.h"
 #include "sliceencoder.h"
+#include "sliceyuvconverter.h"
 #include "worksignal.h"
 
 #include <sgct/glm.h>
@@ -37,6 +39,8 @@ public:
         std::string libxTune = "fastdecode";
         std::string nvencTune = "hq";
         bool nvencHardwareFrames = false;
+        // The CUDA device that OpenGL runs on, if NVENC should encode straight from its memory.
+        AVBufferRef *cudaDevice = nullptr;
         int encodingBitDepth = 8;
         std::string codecProfile;
         std::string tileWidth;
@@ -76,6 +80,8 @@ public:
     void setActive(bool active);
     bool hasEncoder() const;
     bool ok() const;
+    // Whether NVENC takes the frames from the GPU's memory, without a readback.
+    bool usingCudaInterop() const;
     bool usingNvencHardwareFrames() const;
     bool nvencHardwareFramesRequested() const;
     bool readbackQueueFull() const;
@@ -91,6 +97,13 @@ public:
     std::vector<unsigned char>& pixels();
 
 private:
+    // The way of the frames from the window to the encoder.
+    enum class Route {
+        Pixels, // read back as they are, for the encoder to convert
+        Planes, // converted to the encoder's pixel format on the GPU and then read back
+        Cuda // converted on the GPU and encoded there
+    };
+
     struct ReadbackSlot {
         enum class State {
             Free,
@@ -98,6 +111,8 @@ private:
             Encoding // the encoder is reading the frame; it sets the slot free from its thread
         };
 
+        int index = 0;
+        FramePtr cudaFrame;
         GLuint framebuffer = 0;
         GLuint pbo = 0;
         // The memory of the buffer, which stays mapped so that the encoder can read from it.
@@ -108,14 +123,22 @@ private:
         std::atomic<State> state = State::Free;
     };
 
+    bool openEncoder(const EncoderOptions& options, AVBufferRef* cudaDevice);
+    void chooseRoute();
     ReadbackSlot* freeReadbackSlot() const;
+    std::size_t readbackBytes() const;
     bool ensureReadbackSlotPbo(ReadbackSlot& slot);
+    void readBackPixels(ReadbackSlot& slot, GLuint sourceTexture);
+    SliceCudaTransfer::Progress readbackProgress(const ReadbackSlot& slot) const;
     void destroyReadbackSlot(ReadbackSlot& slot);
 
     std::filesystem::path m_output;
     std::unique_ptr<SliceEncoder> m_encoder;
     std::vector<unsigned char> m_pixels;
     glm::ivec2 m_resolution = glm::ivec2{ 0, 0 };
+    Route m_route = Route::Pixels;
+    std::unique_ptr<SliceYuvConverter> m_converter;
+    std::unique_ptr<SliceCudaTransfer> m_cudaTransfer;
     // The encoder's thread refers to the slots, so they must not move.
     std::vector<std::unique_ptr<ReadbackSlot>> m_readbackSlots;
     WorkSignal* m_slotFreed = nullptr;

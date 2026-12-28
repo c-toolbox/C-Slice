@@ -38,6 +38,8 @@ set(CSLICE_SOURCE_FILES
     slicecodecsettings.h
     slicecontroller.cpp
     slicecontroller.h
+    slicecudatransfer.cpp
+    slicecudatransfer.h
     sliceencoder.cpp
     sliceencoder.h
     sliceencodingconfig.cpp
@@ -56,6 +58,8 @@ set(CSLICE_SOURCE_FILES
     slicetypes.h
     slicewuffs.cpp
     slicewuffs.h
+    sliceyuvconverter.cpp
+    sliceyuvconverter.h
     worksignal.h
     settings/slicesettings.kcfg
     settings/slicesettings.kcfgc
@@ -221,6 +225,14 @@ if(NOT CSLICE_FFMPEG_INCLUDE_DIR)
     set(CSLICE_FFMPEG_INCLUDE_DIR ${FFMPEG_INCLUDE_DIRS})
 endif()
 target_include_directories(${TARGET_NAME} BEFORE PRIVATE ${CSLICE_FFMPEG_INCLUDE_DIR})
+
+# NVENC can encode straight from OpenGL textures when the headers that FFmpeg itself uses for CUDA
+# (nv-codec-headers) are available. Without them the frames take a detour through main memory.
+find_path(CSLICE_FFNVCODEC_INCLUDE_DIR ffnvcodec/dynlink_loader.h HINTS ${CSLICE_FFMPEG_INCLUDE_DIR})
+if(CSLICE_FFNVCODEC_INCLUDE_DIR)
+    target_include_directories(${TARGET_NAME} PRIVATE ${CSLICE_FFNVCODEC_INCLUDE_DIR})
+    target_compile_definitions(${TARGET_NAME} PRIVATE CSLICE_HAS_CUDA_INTEROP=1)
+endif()
 target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src ${CSLICE_WUFFS_RELEASE_DIR} ${Libmpv_INCLUDE_DIRS})
 target_link_libraries(${TARGET_NAME} PRIVATE ${TARGET_LIBRARIES})
 # A static SGCT only links the stb_image declarations; the executable provides the implementation

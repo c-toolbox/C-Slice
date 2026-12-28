@@ -31,12 +31,23 @@ extern "C" {
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace CSlice {
+
+struct FreeFrame {
+    void operator()(AVFrame *frame) const { av_frame_free(&frame); }
+};
+using FramePtr = std::unique_ptr<AVFrame, FreeFrame>;
+
+struct ReleaseBuffer {
+    void operator()(AVBufferRef *buffer) const { av_buffer_unref(&buffer); }
+};
+using BufferRef = std::unique_ptr<AVBufferRef, ReleaseBuffer>;
 
 class SliceEncoder {
 public:
@@ -56,6 +67,8 @@ public:
     void setLibxTune(std::string tune);
     void setNvencTune(std::string tune);
     void setNvencHardwareFrames(bool enabled);
+    // The CUDA device that NVENC takes its frames from. Implies setNvencHardwareFrames().
+    void setNvencDevice(AVBufferRef *device);
     void setEncodingBitDepth(int bitDepth);
     // ProRes profile (proxy/lt/standard/hq/4444/4444xq), APV chroma format (422/444) or
     // HAP format (hap/hap_alpha/hap_q). Empty selects the codec's default.
@@ -72,10 +85,20 @@ public:
     void setInputPixelFormat(AVPixelFormat pixelFormat);
 
     bool init(const std::filesystem::path &filename, int width, int height, unsigned int maxEncoderThreads);
-    // Queues a frame of tightly packed pixels, bottom row first, and returns at once. The pixels
-    // are not copied: they have to stay valid until released is called, on the encoder's thread.
+    // The pixel format of the frames that the encoder is given.
+    AVPixelFormat encoderPixelFormat() const;
+    // Whether frames can be queued in encoderPixelFormat(). If not, they have to be in the input
+    // pixel format.
+    bool acceptsConvertedFrames() const;
+    // Where to allocate frames that are already in the memory of the hardware encoder, or null.
+    AVBufferRef *hardwareFrames() const;
+    // Makes a frame of tightly packed pixels without copying them.
+    static FramePtr wrapPixels(AVPixelFormat format, int width, int height, const unsigned char *pixels);
+    // Queues a frame and returns at once. It is in the input pixel format with the bottom row
+    // first, or in the encoder's pixel format or a hardware frame, with the top row first.
+    // released is called on the encoder's thread when the frame's memory can be used again.
     // Returns false when an earlier frame could not be encoded; released is then not called.
-    bool queueFrame(const unsigned char *pixels, std::function<void()> released);
+    bool queueFrame(FramePtr frame, std::function<void()> released);
     // How many of the queued frames the encoder is done with.
     int processedFrameCount() const;
     // Encodes everything that is still queued or held back by the encoder and ends the file.
@@ -94,14 +117,14 @@ public:
 
 private:
     struct QueuedFrame {
-        const unsigned char *pixels = nullptr;
+        FramePtr frame;
         std::function<void()> released;
     };
 
-    bool encodeRgbaPixelsNow(const unsigned char *pixels, const std::function<void()> &released = {});
+    bool encodeNow(AVFrame *frame, const std::function<void()> &released = {});
     bool drainFilterGraph();
     bool flushFilterGraph();
-    bool convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, const unsigned char *pixels);
+    bool convertFrame(AVFrame *outFrame, AVFrame *inFrame);
     bool encodeFrame(AVFrame *frame);
     void applyFrameSizeCap(const AVFrame *frame);
     AVCodecContext *frameSizeCapContext(int qp);
@@ -123,7 +146,6 @@ private:
     AVStream *m_stream = nullptr;
     AVCodecContext *m_codecContext = nullptr;
     SwsContext *m_swsContext = nullptr;
-    AVFrame *m_tmpFrame = nullptr;
     AVFrame *m_filteredFrame = nullptr;
     AVFrame *m_outputFrame = nullptr;
     AVPacket *m_packet = nullptr;
@@ -160,6 +182,7 @@ private:
     int m_frameSizeCapHighestQp = 0;
     std::int64_t m_frameSizeCapLargestBase = 0;
     bool m_nvencHardwareFrames = false;
+    BufferRef m_nvencDevice;
     bool m_usingNvencHardwareFrames = false;
     // True whenever frames are uploaded into m_encoderHardwareFramesContext
     // before encoding (CUDA for NVENC, Vulkan for apv_vulkan).

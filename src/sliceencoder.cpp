@@ -16,6 +16,7 @@
 #include <QJsonValue>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <cstdio>
@@ -354,6 +355,11 @@ void SliceEncoder::setNvencHardwareFrames(bool enabled)
     m_nvencHardwareFrames = enabled;
 }
 
+void SliceEncoder::setNvencDevice(AVBufferRef *device)
+{
+    m_nvencDevice.reset(device ? av_buffer_ref(device) : nullptr);
+}
+
 void SliceEncoder::setEncodingBitDepth(int bitDepth)
 {
     // 12-bit is used by APV only; the other codecs treat it as 10-bit.
@@ -518,9 +524,7 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     }
     av_dict_free(&codecOptions);
 
-    const AVPixelFormat conversionPixelFormat = m_usingHardwareFrames && m_encoderHardwareFramesContext
-        ? reinterpret_cast<AVHWFramesContext *>(m_encoderHardwareFramesContext->data)->sw_format
-        : m_codecContext->pix_fmt;
+    const AVPixelFormat conversionPixelFormat = encoderPixelFormat();
 
     // Allocate SwsContext manually using the modern FFmpeg API.
     // This allows explicit control over the thread count for multi-threaded scaling.
@@ -599,15 +603,55 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     return true;
 }
 
-bool SliceEncoder::queueFrame(const unsigned char *pixels, std::function<void()> released)
+AVPixelFormat SliceEncoder::encoderPixelFormat() const
 {
-    if (!pixels || !m_ok) {
+    return m_usingHardwareFrames && m_encoderHardwareFramesContext
+        ? reinterpret_cast<const AVHWFramesContext *>(m_encoderHardwareFramesContext->data)->sw_format
+        : m_codecContext->pix_fmt;
+}
+
+bool SliceEncoder::acceptsConvertedFrames() const
+{
+    // These encoders make their own copy of a frame. Others keep frames until later, so that
+    // their memory can not be used again when the encoder has returned.
+    static constexpr std::array<std::string_view, 4> copyingEncoders = { "libx264", "libx265", "h264_nvenc", "hevc_nvenc" };
+    return !m_filterInitialized && std::ranges::contains(copyingEncoders, std::string_view(m_codecContext->codec->name));
+}
+
+AVBufferRef *SliceEncoder::hardwareFrames() const
+{
+    return m_encoderHardwareFramesContext;
+}
+
+FramePtr SliceEncoder::wrapPixels(AVPixelFormat format, int width, int height, const unsigned char *pixels)
+{
+    FramePtr frame(av_frame_alloc());
+    if (!frame) {
+        return nullptr;
+    }
+    frame->format = format;
+    frame->width = width;
+    frame->height = height;
+    const int bytes = av_image_fill_arrays(frame->data, frame->linesize, pixels, format, width, height, 1);
+    if (bytes < 0) {
+        return nullptr;
+    }
+    // FFmpeg copies the pixels of frames that have no buffer reference, which takes longer than
+    // to convert them. This reference does not own the pixels.
+    frame->buf[0] = av_buffer_create(const_cast<std::uint8_t *>(pixels), static_cast<size_t>(bytes),
+        [](void *, std::uint8_t *) {}, nullptr, AV_BUFFER_FLAG_READONLY);
+    return frame->buf[0] ? std::move(frame) : nullptr;
+}
+
+bool SliceEncoder::queueFrame(FramePtr frame, std::function<void()> released)
+{
+    if (!frame || !m_ok) {
         return false;
     }
 
     {
         std::lock_guard<std::mutex> lock(m_workerMutex);
-        m_queue.push_back(QueuedFrame{ pixels, std::move(released) });
+        m_queue.push_back(QueuedFrame{ std::move(frame), std::move(released) });
     }
     m_workerStart.notify_one();
     return true;
@@ -618,11 +662,11 @@ int SliceEncoder::processedFrameCount() const
     return m_processedFrames.load();
 }
 
-bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels, const std::function<void()> &released)
+bool SliceEncoder::encodeNow(AVFrame *frame, const std::function<void()> &released)
 {
-    // The pixels are given back as soon as they are converted, so that the next frame can be
-    // read into them while this one is encoded, and in any case when this function returns.
-    struct ReleasePixels {
+    // The frame's memory is given back as soon as it is converted, so that the next frame can be
+    // read into it while this one is encoded, and in any case when this function returns.
+    struct ReleaseMemory {
         const std::function<void()> &released;
         bool done = false;
         void now()
@@ -632,10 +676,10 @@ bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels, const std::f
             }
             done = true;
         }
-        ~ReleasePixels() { now(); }
-    } releasePixels{ released };
+        ~ReleaseMemory() { now(); }
+    } releaseMemory{ released };
 
-    if (!m_ok || !pixels) {
+    if (!m_ok || !frame) {
         return false;
     }
 
@@ -647,14 +691,18 @@ bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels, const std::f
         }
     }
 
-    if (!convertPixelsToFrame(m_outputFrame, m_tmpFrame, pixels)) {
-        m_ok = false;
-        return false;
+    if (frame->format == m_inputPixelFormat) {
+        if (!convertFrame(m_outputFrame, frame)) {
+            m_ok = false;
+            return false;
+        }
+        releaseMemory.now();
+        frame = m_outputFrame;
     }
-    releasePixels.now();
+    frame->pts = m_frameCounter++;
 
     if (m_filterInitialized) {
-        if (av_buffersrc_add_frame_flags(m_bufferSourceContext, m_outputFrame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
+        if (av_buffersrc_add_frame_flags(m_bufferSourceContext, frame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
             std::fprintf(stderr, "Error while feeding the filtergraph\n");
             m_ok = false;
             return false;
@@ -667,7 +715,7 @@ bool SliceEncoder::encodeRgbaPixelsNow(const unsigned char *pixels, const std::f
         return true;
     }
 
-    m_ok = encodeFrame(m_outputFrame);
+    m_ok = encodeFrame(frame);
     return m_ok;
 }
 
@@ -745,10 +793,11 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     if (!encoder.init(filename, width, height, 1)) {
         return false;
     }
-    return encoder.encodeRgbaPixelsNow(bgrPixels) && encoder.drain();
+    const FramePtr frame = wrapPixels(AV_PIX_FMT_BGR24, width, height, bgrPixels);
+    return encoder.encodeNow(frame.get()) && encoder.drain();
 }
 
-bool SliceEncoder::convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, const unsigned char *pixels)
+bool SliceEncoder::convertFrame(AVFrame *outFrame, AVFrame *inFrame)
 {
     int ret = av_frame_make_writable(outFrame);
     if (ret < 0) {
@@ -756,37 +805,18 @@ bool SliceEncoder::convertPixelsToFrame(AVFrame *outFrame, AVFrame *tmpFrame, co
         return false;
     }
 
-    ret = av_image_fill_arrays(tmpFrame->data, tmpFrame->linesize, pixels, m_inputPixelFormat, m_width, m_height, 1);
-    if (ret < 0) {
-        std::fprintf(stderr, "Error filling image arrays\n");
-        return false;
-    }
-
-    // sws_scale_frame() makes its own copy of frames that have no buffer reference, which takes
-    // longer than the conversion. This one only refers to the pixels; it does not own them.
-    av_buffer_unref(&tmpFrame->buf[0]);
-    tmpFrame->buf[0] = av_buffer_create(const_cast<std::uint8_t *>(pixels), static_cast<size_t>(ret),
-        [](void *, std::uint8_t *) {}, nullptr, AV_BUFFER_FLAG_READONLY);
-    if (!tmpFrame->buf[0]) {
-        std::fprintf(stderr, "Could not allocate the reference to the frame's pixels\n");
-        return false;
-    }
-
     // Zero-copy vertical flip: point to the last row and use negative line size.
     // This is the original technique and has zero CPU overhead.
-    tmpFrame->data[0] += tmpFrame->linesize[0] * (m_height - 1);
-    tmpFrame->linesize[0] = -tmpFrame->linesize[0];
+    inFrame->data[0] += inFrame->linesize[0] * (m_height - 1);
+    inFrame->linesize[0] = -inFrame->linesize[0];
 
     // sws_scale_frame is a multi-threaded alternative to sws_scale that provides
     // better performance for large frames (4K/8K) by utilizing multiple CPU cores.
-    ret = sws_scale_frame(m_swsContext, outFrame, tmpFrame);
-    av_buffer_unref(&tmpFrame->buf[0]);
+    ret = sws_scale_frame(m_swsContext, outFrame, inFrame);
     if (ret < 0) {
         std::fprintf(stderr, "Failed to convert frame %d: %s\n", m_frameCounter, av_err2str(ret));
         return false;
     }
-
-    outFrame->pts = m_frameCounter++;
     return true;
 }
 
@@ -795,7 +825,7 @@ bool SliceEncoder::encodeFrame(AVFrame *frame)
     AVFrame *frameToEncode = frame;
     AVFrame *hardwareFrame = nullptr;
 
-    if (frame && m_usingHardwareFrames) {
+    if (frame && m_usingHardwareFrames && !frame->hw_frames_ctx) {
         hardwareFrame = av_frame_alloc();
         if (!hardwareFrame) {
             std::fprintf(stderr, "Could not allocate hardware frame for encoder upload\n");
@@ -985,25 +1015,13 @@ bool SliceEncoder::allocateBuffers()
         std::fprintf(stderr, "Could not allocate output frame\n");
         return false;
     }
-    const AVPixelFormat outputPixelFormat = m_usingHardwareFrames && m_encoderHardwareFramesContext
-        ? reinterpret_cast<AVHWFramesContext *>(m_encoderHardwareFramesContext->data)->sw_format
-        : m_codecContext->pix_fmt;
-    m_outputFrame->format = outputPixelFormat;
+    m_outputFrame->format = encoderPixelFormat();
     m_outputFrame->width = m_width;
     m_outputFrame->height = m_height;
     if (av_frame_get_buffer(m_outputFrame, 0) < 0) {
         std::fprintf(stderr, "Could not allocate output frame buffer\n");
         return false;
     }
-
-    m_tmpFrame = av_frame_alloc();
-    if (!m_tmpFrame) {
-        std::fprintf(stderr, "Could not allocate temporary frame\n");
-        return false;
-    }
-    m_tmpFrame->format = m_inputPixelFormat;
-    m_tmpFrame->width = m_width;
-    m_tmpFrame->height = m_height;
 
     m_filteredFrame = av_frame_alloc();
     if (!m_filteredFrame) {
@@ -1300,7 +1318,7 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
 
 bool SliceEncoder::nvencHardwareFramesRequested() const
 {
-    if (!m_nvencHardwareFrames || !m_codecContext || !m_codecContext->codec) {
+    if ((!m_nvencHardwareFrames && !m_nvencDevice) || !m_codecContext || !m_codecContext->codec) {
         return false;
     }
 
@@ -1324,8 +1342,14 @@ bool SliceEncoder::setupHardwareFrames(AVHWDeviceType deviceType, AVPixelFormat 
 {
     const AVPixelFormat softwareFormat = m_codecContext->pix_fmt;
     const char *deviceName = av_hwdevice_get_type_name(deviceType);
-    int ret = av_hwdevice_ctx_create(&m_encoderHardwareDeviceContext, deviceType, nullptr, nullptr, 0);
-    if (ret < 0) {
+    int ret = 0;
+    if (deviceType == AV_HWDEVICE_TYPE_CUDA && m_nvencDevice) {
+        m_encoderHardwareDeviceContext = av_buffer_ref(m_nvencDevice.get());
+    }
+    else {
+        ret = av_hwdevice_ctx_create(&m_encoderHardwareDeviceContext, deviceType, nullptr, nullptr, 0);
+    }
+    if (ret < 0 || !m_encoderHardwareDeviceContext) {
         std::fprintf(stderr, "Could not create %s device for %s hardware frames: %s\n", deviceName, label, av_err2str(ret));
         return false;
     }
@@ -1586,7 +1610,7 @@ void SliceEncoder::workerLoop()
             m_queue.pop_front();
         }
         // After an error the remaining frames are only given back.
-        encodeRgbaPixelsNow(frame.pixels, frame.released);
+        encodeNow(frame.frame.get(), frame.released);
         ++m_processedFrames;
     }
 }
@@ -1691,9 +1715,6 @@ void SliceEncoder::cleanup()
     }
     if (m_encoderHardwareDeviceContext) {
         av_buffer_unref(&m_encoderHardwareDeviceContext);
-    }
-    if (m_tmpFrame) {
-        av_frame_free(&m_tmpFrame);
     }
     if (m_outputFrame) {
         av_frame_free(&m_outputFrame);

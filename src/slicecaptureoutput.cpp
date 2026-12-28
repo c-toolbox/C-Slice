@@ -11,7 +11,10 @@
 #include <sgct/window.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <numeric>
+#include <thread>
 
 namespace CSlice {
 
@@ -42,6 +45,17 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     }
 
     m_resolution = resolution;
+    sgct::Window::makeSharedContextCurrent();
+    if (!openEncoder(options, options.cudaDevice) && !(options.cudaDevice && openEncoder(options, nullptr))) {
+        m_active = false;
+        return false;
+    }
+    chooseRoute();
+    return true;
+}
+
+bool SliceCaptureOutput::openEncoder(const EncoderOptions& options, AVBufferRef* cudaDevice)
+{
     m_encoder = std::make_unique<SliceEncoder>();
     m_encoder->setUseOnlyIframes(options.useOnlyIframes);
     m_encoder->setGopSize(options.gopSize);
@@ -54,6 +68,7 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     m_encoder->setLibxTune(options.libxTune);
     m_encoder->setNvencTune(options.nvencTune);
     m_encoder->setNvencHardwareFrames(options.nvencHardwareFrames);
+    m_encoder->setNvencDevice(cudaDevice);
     m_encoder->setEncodingBitDepth(options.encodingBitDepth);
     m_encoder->setCodecProfile(options.codecProfile);
     m_encoder->setTileWidth(options.tileWidth);
@@ -63,10 +78,35 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     m_encoder->setInputPixelFormat(AV_PIX_FMT_BGR24);
     if (!m_encoder->init(m_output, m_resolution.x, m_resolution.y, options.maxEncoderThreads)) {
         m_encoder.reset();
-        m_active = false;
         return false;
     }
     return true;
+}
+
+// Takes the fastest way that works for this encoder.
+void SliceCaptureOutput::chooseRoute()
+{
+    m_route = Route::Pixels;
+    if (!m_encoder->acceptsConvertedFrames()) {
+        return;
+    }
+    m_converter = std::make_unique<SliceYuvConverter>();
+    if (!m_converter->initialize(m_encoder->encoderPixelFormat(), m_resolution)) {
+        m_converter.reset();
+        return;
+    }
+    m_route = Route::Planes;
+
+    if (!m_encoder->usingNvencHardwareFrames()) {
+        return;
+    }
+    m_cudaTransfer = std::make_unique<SliceCudaTransfer>();
+    if (m_cudaTransfer->initialize(m_encoder->hardwareFrames(), m_converter->planes(), m_captureSlotCount)) {
+        m_route = Route::Cuda;
+    }
+    else {
+        m_cudaTransfer.reset();
+    }
 }
 
 bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
@@ -76,7 +116,6 @@ bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
     if (sourceTexture == 0 || resolution.x <= 0 || resolution.y <= 0) {
         return false;
     }
-
     // An encoder can not change its size.
     if (m_encoder && resolution != m_resolution) {
         return false;
@@ -87,37 +126,78 @@ bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
     sgct::Window::makeSharedContextCurrent();
     while (m_readbackSlots.size() < static_cast<std::size_t>(m_captureSlotCount)) {
         m_readbackSlots.push_back(std::make_unique<ReadbackSlot>());
+        m_readbackSlots.back()->index = static_cast<int>(m_readbackSlots.size()) - 1;
     }
     ReadbackSlot* slot = freeReadbackSlot();
-    if (!slot || !ensureReadbackSlotPbo(*slot)) {
+    if (!slot) {
         return false;
     }
 
-    GLint previousReadFramebuffer = 0;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
-    if (slot->framebuffer == 0) {
-        glGenFramebuffers(1, &slot->framebuffer);
+    if (m_route != Route::Pixels) {
+        m_converter->convert(sourceTexture);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, slot->framebuffer);
-    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sourceTexture, 0);
-    glReadBuffer(GL_COLOR_ATTACHMENT0);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot->pbo);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, resolution.x, resolution.y, m_pixelFormat, GL_UNSIGNED_BYTE, nullptr);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
-
-    slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (m_route == Route::Cuda) {
+        slot->cudaFrame = m_cudaTransfer->start(slot->index);
+        if (!slot->cudaFrame) {
+            return false;
+        }
+    }
+    else {
+        if (!ensureReadbackSlotPbo(*slot)) {
+            return false;
+        }
+        if (m_route == Route::Planes) {
+            m_converter->readBack(slot->pbo);
+        }
+        else {
+            readBackPixels(*slot, sourceTexture);
+        }
+        slot->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
     glFlush();
     slot->sequenceIndex = sequenceIndex;
     slot->state = ReadbackSlot::State::Reading;
     return true;
 }
 
+void SliceCaptureOutput::readBackPixels(ReadbackSlot& slot, GLuint sourceTexture)
+{
+    GLint previousReadFramebuffer = 0;
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousReadFramebuffer);
+    if (slot.framebuffer == 0) {
+        glGenFramebuffers(1, &slot.framebuffer);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, slot.framebuffer);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sourceTexture, 0);
+    glReadBuffer(GL_COLOR_ATTACHMENT0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, slot.pbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, m_resolution.x, m_resolution.y, m_pixelFormat, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previousReadFramebuffer));
+}
+
+SliceCudaTransfer::Progress SliceCaptureOutput::readbackProgress(const ReadbackSlot& slot) const
+{
+    if (m_route == Route::Cuda) {
+        return m_cudaTransfer->progress(slot.index);
+    }
+    switch (glClientWaitSync(slot.fence, 0, 0)) {
+    case GL_ALREADY_SIGNALED:
+    case GL_CONDITION_SATISFIED:
+        return SliceCudaTransfer::Progress::Finished;
+    case GL_TIMEOUT_EXPIRED:
+        return SliceCudaTransfer::Progress::Copying;
+    default:
+        return SliceCudaTransfer::Progress::Failed;
+    }
+}
+
 bool SliceCaptureOutput::pump(bool block)
 {
     // The GPU needs a fraction of a second for the few frames there can be, unless it hangs.
-    constexpr GLuint64 maxWait = 30'000'000'000; // nanoseconds
+    constexpr auto maxWait = std::chrono::seconds(30);
+    const auto giveUpAt = std::chrono::steady_clock::now() + maxWait;
     while (m_active) {
         const auto it = std::ranges::find_if(m_readbackSlots, [this](const std::unique_ptr<ReadbackSlot>& slot) {
             return slot->state == ReadbackSlot::State::Reading && slot->sequenceIndex == m_readBackFrames;
@@ -127,16 +207,31 @@ bool SliceCaptureOutput::pump(bool block)
         }
 
         ReadbackSlot& slot = **it;
-        const GLenum waitResult = glClientWaitSync(slot.fence, 0, block ? maxWait : 0);
-        if (waitResult == GL_TIMEOUT_EXPIRED && !block) {
+        const SliceCudaTransfer::Progress progress = readbackProgress(slot);
+        if (progress == SliceCudaTransfer::Progress::Copying && !block) {
             break;
         }
-        if (waitResult != GL_ALREADY_SIGNALED && waitResult != GL_CONDITION_SATISFIED) {
+        if (progress == SliceCudaTransfer::Progress::Copying && std::chrono::steady_clock::now() < giveUpAt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        if (progress != SliceCudaTransfer::Progress::Finished) {
             std::fprintf(stderr, "Could not read frame %d back from the GPU\n", slot.sequenceIndex);
             return false;
         }
-        glDeleteSync(slot.fence);
-        slot.fence = nullptr;
+
+        FramePtr frame;
+        if (m_route == Route::Cuda) {
+            frame = std::move(slot.cudaFrame);
+        }
+        else {
+            glDeleteSync(slot.fence);
+            slot.fence = nullptr;
+            if (m_encoder) {
+                const AVPixelFormat format = m_route == Route::Planes ? m_encoder->encoderPixelFormat() : AV_PIX_FMT_BGR24;
+                frame = SliceEncoder::wrapPixels(format, m_resolution.x, m_resolution.y, slot.pixels);
+            }
+        }
         ++m_readBackFrames;
 
         if (!m_encoder) {
@@ -144,7 +239,7 @@ bool SliceCaptureOutput::pump(bool block)
             continue;
         }
         slot.state = ReadbackSlot::State::Encoding;
-        const bool queued = m_encoder->queueFrame(slot.pixels, [&slot, slotFreed = m_slotFreed]() {
+        const bool queued = m_encoder->queueFrame(std::move(frame), [&slot, slotFreed = m_slotFreed]() {
             slot.state = ReadbackSlot::State::Free;
             if (slotFreed) {
                 slotFreed->notify();
@@ -166,6 +261,9 @@ void SliceCaptureOutput::cleanup()
 {
     // The encoder still reads from the slots until it is gone.
     m_encoder.reset();
+    m_cudaTransfer.reset();
+    m_converter.reset();
+    m_route = Route::Pixels;
     for (const std::unique_ptr<ReadbackSlot>& slot : m_readbackSlots) {
         destroyReadbackSlot(*slot);
     }
@@ -193,6 +291,11 @@ bool SliceCaptureOutput::hasEncoder() const
 bool SliceCaptureOutput::ok() const
 {
     return !m_encoder || m_encoder->isOk();
+}
+
+bool SliceCaptureOutput::usingCudaInterop() const
+{
+    return m_route == Route::Cuda;
 }
 
 bool SliceCaptureOutput::usingNvencHardwareFrames() const
@@ -258,10 +361,18 @@ SliceCaptureOutput::ReadbackSlot* SliceCaptureOutput::freeReadbackSlot() const
     return it == m_readbackSlots.end() ? nullptr : it->get();
 }
 
+std::size_t SliceCaptureOutput::readbackBytes() const
+{
+    if (m_route == Route::Planes) {
+        return std::accumulate(m_converter->planes().begin(), m_converter->planes().end(), std::size_t{ 0 },
+            [](std::size_t sum, const SliceYuvConverter::Plane& plane) { return sum + plane.bytes(); });
+    }
+    return static_cast<std::size_t>(m_resolution.x) * static_cast<std::size_t>(m_resolution.y) * static_cast<std::size_t>(m_bytesPerPixel);
+}
+
 bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot)
 {
-    const std::size_t bytes = static_cast<std::size_t>(m_resolution.x) *
-        static_cast<std::size_t>(m_resolution.y) * static_cast<std::size_t>(m_bytesPerPixel);
+    const std::size_t bytes = readbackBytes();
     if (slot.pixels && slot.bytes == bytes) {
         return true;
     }
@@ -292,6 +403,7 @@ void SliceCaptureOutput::destroyReadbackSlot(ReadbackSlot& slot)
         glDeleteFramebuffers(1, &slot.framebuffer);
         slot.framebuffer = 0;
     }
+    slot.cudaFrame.reset();
     slot.pixels = nullptr;
     slot.bytes = 0;
     slot.sequenceIndex = -1;
