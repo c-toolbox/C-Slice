@@ -19,6 +19,8 @@ CJobSocket::CJobSocket(QLocalSocket *socket, CJobServer *server, QObject *parent
     , m_socket(socket)
     , m_server(server)
 {
+    // It belongs to the QLocalServer at first, which would delete it while it is still used here
+    m_socket->setParent(this);
     connect(m_socket, &QLocalSocket::readyRead, this, &CJobSocket::onReadyRead);
     connect(m_socket, &QLocalSocket::disconnected, this, &CJobSocket::onDisconnected);
 }
@@ -32,20 +34,17 @@ CJobSocket::~CJobSocket()
 
 void CJobSocket::onReadyRead()
 {
-    while (m_socket && m_socket->bytesAvailable() > 0) {
-        // Split on bytes and decode whole lines only: a read can end inside a UTF-8 character (å, ä, ö).
-        m_buffer += m_socket->readAll();
+    m_buffer += m_socket->readAll();
 
-        // Process complete messages
-        qsizetype newlinePos;
-        while ((newlinePos = m_buffer.indexOf('\n')) >= 0) {
-            const QByteArray message = m_buffer.left(newlinePos);
-            m_buffer.remove(0, newlinePos + 1);
-
-            if (!message.trimmed().isEmpty()) {
-                processMessage(QString::fromUtf8(message));
-            }
+    // Process complete messages
+    qsizetype newline = m_buffer.indexOf('\n');
+    while (newline >= 0) {
+        const QByteArray message = m_buffer.left(newline).trimmed();
+        m_buffer.remove(0, newline + 1);
+        if (!message.isEmpty()) {
+            processMessage(message);
         }
+        newline = m_buffer.indexOf('\n');
     }
 }
 
@@ -55,11 +54,11 @@ void CJobSocket::onDisconnected()
     Q_EMIT socketClosed(this);
 }
 
-void CJobSocket::processMessage(const QString &message)
+void CJobSocket::processMessage(const QByteArray &message)
 {
     qCDebug(cjobSocket) << "Received:" << message;
 
-    QJsonDocument doc = QJsonDocument::fromJson(message.toUtf8());
+    QJsonDocument doc = QJsonDocument::fromJson(message);
     if (!doc.isObject()) {
         qCWarning(cjobSocket) << "Invalid JSON message";
         return;

@@ -156,6 +156,7 @@ class SliceController : public QObject {
 
     // Queue properties (mirroring C-Stitch)
     Q_PROPERTY(bool cjobEnabled READ isCJobEnabled WRITE setCJobEnabled NOTIFY cjobEnabledChanged)
+    Q_PROPERTY(bool cjobConnected READ isCJobConnected NOTIFY cjobConnectedChanged)
     Q_PROPERTY(int internalQueueSize READ internalQueueSize NOTIFY internalQueueChanged)
     Q_PROPERTY(QStringList internalQueuedJobs READ internalQueuedJobs NOTIFY internalQueueChanged)
     Q_PROPERTY(bool internalQueueRunning READ isInternalQueueRunning WRITE setInternalQueueRunning NOTIFY internalQueueRunningChanged)
@@ -621,6 +622,7 @@ Q_SIGNALS:
 
     // Queue signals (mirroring C-Stitch)
     void cjobEnabledChanged();
+    void cjobConnectedChanged();
     void internalQueueChanged();
     void internalQueueRunningChanged();
     void runningJobIndexChanged();
@@ -964,13 +966,17 @@ private:
     void disconnectFromCJobServer();
     void sendJsonToCJob(const QJsonObject &json);
     void onCJobReadyRead();
-    void processCJobMessage(const QString &message);
+    void processCJobMessage(const QByteArray &message);
+    void launchCJobJob(const QString &jobId);
+    void launchWaitingCJobJob();
 
     // Queue state
     bool m_cjobEnabled = false;
     QLocalSocket *m_cjobSocket = nullptr;
+    QTimer m_cjobReconnectTimer;
     QByteArray m_cjobBuffer;  // Bytes of a C-Job message line not yet complete
     QString m_currentCJobJobId;  // Current job ID being processed from C-Job
+    QString m_waitingCJobJobId;  // Launched by C-Job during another run, starts after it
     QVector<JobInfo> m_queue;  // Internal job queue
     QMap<QString, JobInfo> m_storedJobs;  // Full job parameters keyed by job ID
 
@@ -1001,6 +1007,7 @@ private:
     // For queue and C-Job launches: marks the job running, launches it, and settles it at once
     // if the launch was rejected (no node process will finish to do that later)
     void startTrackedLaunch(const QString &queueJobId, const QString &cjobJobId);
+    void launchStoredJob(const JobInfo &info, const QString &queueJobId, const QString &cjobJobId);
     void reportCJobResult(const QString &jobId, const QString &status);
     int queueIndexOf(const QString &jobId) const;
     int nextPendingQueueIndex() const;

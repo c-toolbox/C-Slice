@@ -33,13 +33,13 @@ private Q_SLOTS:
     void onDisconnected();
 
 private:
-    void processMessage(const QString &message);
+    void processMessage(const QByteArray &message);
     void sendJson(const QJsonObject &json);
 
     QLocalSocket *m_socket = nullptr;
     CJobServer *m_server = nullptr;
     QString m_instanceId;
-    QByteArray m_buffer;  // Bytes of a message line not yet complete
+    QByteArray m_buffer;
 };
 
 #endif // CJOB_SOCKET_H

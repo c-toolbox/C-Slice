@@ -82,13 +82,13 @@ C-Job stores only job metadata (ID, name, status). Full job parameters remain st
 
 ### Communication protocol
 
-C-Slice and C-Job communicate over a **local TCP socket** using newline-delimited JSON messages:
+C-Slice and C-Job communicate over a **local socket** using newline-delimited JSON messages:
 
 ```json
 {"type":"register_instance","instance_id":"C-Slice-12345"}
 {"type":"submit_job","job_id":"job-a1b2c3d4e5f6","job_name":"..."}
 {"type":"launch_job","job_id":"job-a1b2c3d4e5f6"}
-{"type":"complete_job","job_id":"job-a1b2c3d4e5f6"}
+{"type":"complete_job","job_id":"job-a1b2c3d4e5f6","status":"completed"}
 ```
 
 ### Message types
@@ -98,7 +98,7 @@ C-Slice and C-Job communicate over a **local TCP socket** using newline-delimite
 | Client → Server | `register_instance` | Worker registers itself with a unique instance ID when connecting |
 | Client → Server | `submit_job` | Worker submits a job to the queue with its unique ID and descriptive name |
 | Client → Server | `progress_update` | Worker reports progress for a running job |
-| Client → Server | `complete_job` | Worker notifies that a job has finished processing |
+| Client → Server | `complete_job` | Worker notifies that a job has ended, with the `status` `completed`, `failed`, or `aborted` |
 | Server → Client | `launch_job` | Server tells a worker to start processing a specific job by ID |
 | Server → Client | `job_complete` | Server confirms job completion in the queue |
 
@@ -109,6 +109,9 @@ Set `cjobEnabled` to `true` (or call `setCJobEnabled(true)`) to connect C-Slice 
 1. C-Slice creates a `QLocalSocket` and connects to the server named `"C-Job"`.
 2. On connection, it sends a registration message with a unique instance ID like `"C-Slice-42891"`.
 3. The server registers the socket in its instance map.
+4. C-Slice submits all jobs in its queue, except one that is already running. C-Job ignores jobs that it already has.
+
+As long as C-Job is enabled, C-Slice tries to connect every two seconds when there is no connection. C-Job can therefore be started later or restarted without losing jobs. C-Slice and C-Stitch can use the same C-Job at the same time.
 
 Check connection status with `isCJobConnected()`.
 
@@ -118,17 +121,17 @@ When C-Job is enabled, calling `queueJob()` submits the job to both the internal
 
 1. A unique UUID is generated as the job ID (e.g., `"job-a1b2c3d4e5f6"`).
 2. Full job parameters are stored locally in `m_storedJobs[jobId]`.
-3. Only `{job_id, job_name}` is sent to the C-Job server — **no parameters** are transmitted.
+3. Only `{job_id, job_name}` is sent to the C-Job server — **no parameters** are transmitted. Without a connection, the job is submitted when there is one.
 
 You can also submit directly using `submitToCJob(jobId)`.
 
 ### Queue processing flow
 
 1. **Server**: When `setQueueRunning(true)` is called on the C-Job server, it takes the first job ID from its queue.
-2. **Instance selection**: The server finds which instance submitted the job, or falls back to any available connected worker.
+2. **Instance selection**: The server finds which instance submitted the job. Only that instance has the parameters, so the job fails if it is not connected, and the next job is tried.
 3. **Launch command**: Server sends only the job ID: `{"type": "launch_job", "job_id": "job-a1b2c3d4e5f6"}`.
-4. **Client**: C-Slice receives the message, looks up `m_storedJobs[jobId]`, applies those parameters, then launches the slice job.
-5. **Completion**: When finished, C-Slice sends `complete_job` and removes the job from local storage.
+4. **Client**: C-Slice receives the message, looks up `m_storedJobs[jobId]`, applies those parameters, then launches the slice job. If C-Slice is busy with another run, the job starts when that run has ended.
+5. **Completion**: When finished, C-Slice sends `complete_job` with the status and removes a completed job from its queue. A failed or aborted job stays, so that it can be run again.
 
 ### Sequential processing
 
@@ -136,8 +139,8 @@ C-Job processes jobs sequentially — one at a time:
 
 - A `m_processing` flag prevents concurrent execution.
 - The queue auto-starts the next job only after the current one completes.
-- Jobs cannot be removed while actively processing.
-- If no instances are available, the job is marked as "Failed" and the next job is attempted.
+- The running job cannot be removed.
+- If the instance that submitted a job is not connected, the job is marked as "Failed" and the next job is attempted.
 
 ## JobInfo structure
 

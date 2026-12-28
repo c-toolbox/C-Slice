@@ -63,8 +63,6 @@ set(CSLICE_SOURCE_FILES
     worksignal.h
     settings/slicesettings.kcfg
     settings/slicesettings.kcfgc
-    jobqueue/jobqueuemodel.cpp
-    jobqueue/jobqueuemodel.h
     jobqueue/slicequeuemodel.cpp
     jobqueue/slicequeuemodel.h
 )
@@ -85,6 +83,14 @@ target_sources(${TARGET_NAME}
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} PREFIX "Cpp" FILES ${CSLICE_SOURCE_FILES})
 
+# The queue list model is shared with C-Job (sources in cjob/); build the same file
+set(CSLICE_SHARED_SOURCE_FILES
+    cjob/src/jobqueue/jobqueuemodel.cpp
+    cjob/src/jobqueue/jobqueuemodel.h
+)
+target_sources(${TARGET_NAME} PRIVATE ${CSLICE_SHARED_SOURCE_FILES})
+source_group("Cpp/shared" FILES ${CSLICE_SHARED_SOURCE_FILES})
+
 find_package(QT NAMES Qt6)
 if(${QT_VERSION_MAJOR} GREATER_EQUAL 6 AND ${QT_VERSION_MINOR} GREATER_EQUAL 8)
     qt_standard_project_setup(REQUIRES 6.8)
@@ -96,12 +102,14 @@ if(Qt6_VERSION VERSION_GREATER_EQUAL 6.8.0)
     qt_policy(SET QTP0004 NEW)
 endif()
 
+# The queue list is shared with C-Job, like its model
 set(CSLICE_QML_FILES
     qml/AudioMuxerDialog.qml
     qml/EncodingConfigDialog.qml
     qml/Main.qml
     qml/OutputPathConfigDialog.qml
     qml/SettingsDialog.qml
+    cjob/src/qml/JobQueueView.qml
 )
 
 if(CSLICE_FAST_QML_BUILD)

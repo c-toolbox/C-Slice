@@ -183,6 +183,10 @@ void CJobServer::addJobToQueueWithName(const QString &instanceId, const QString 
         qCInfo(cjobServer) << "Job already in queue:" << jobId;
         return;
     }
+    if (m_processing && m_currentJobId == jobId) {
+        qCInfo(cjobServer) << "Job already running:" << jobId;
+        return;
+    }
 
     m_jobQueue.append(jobId);
     
@@ -230,6 +234,11 @@ QStringList CJobServer::jobOwners() const
         }
     }
     return owners;
+}
+
+QString CJobServer::currentJobName() const
+{
+    return m_jobs.value(m_currentJobId).jobName;
 }
 
 void CJobServer::removeJobFromQueue(const QString &jobId)
@@ -337,6 +346,7 @@ void CJobServer::startNextJob()
     // Send launch command to the target instance
     sendLaunchCommand(targetSocket, jobId);
     
+    Q_EMIT jobsChanged();  // The job was taken off the queue
     Q_EMIT processingChanged();
     Q_EMIT jobLaunched(jobId, submittingInstanceId);
 }

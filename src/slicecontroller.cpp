@@ -48,6 +48,7 @@ Q_LOGGING_CATEGORY(cjobClient, "CSlice.cjobclient")
 #include <functional>
 #include <limits>
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -1258,6 +1259,10 @@ private:
 SliceController::SliceController(QObject *parent)
     : QObject(parent)
 {
+    // C-Job can be started after C-Slice, or be restarted
+    m_cjobReconnectTimer.setInterval(2000);
+    connect(&m_cjobReconnectTimer, &QTimer::timeout, this, &SliceController::connectToCJobServer);
+
     m_sliceEstimateThread = new SliceEstimateThread([this](const QString &estimate) {
         QMetaObject::invokeMethod(this, [this, estimate]() {
             // Without this, an estimate (e.g. "no progress for …") could follow "Completed.".
@@ -1513,6 +1518,7 @@ void SliceController::onNodeProcessFinished(int exitCode, QProcess::ExitStatus e
         finishSliceRemainingTime(m_sliceRemainingTime.startsWith(QStringLiteral("unknown")) ? QString() : m_sliceRemainingTime);
     }
     Q_EMIT runningChanged();
+    launchWaitingCJobJob();
 }
 
 void SliceController::abandonNodeProcess()
@@ -5353,27 +5359,34 @@ QString SliceController::generateJobName() const
 
 void SliceController::connectToCJobServer()
 {
-    if (m_cjobSocket && m_cjobSocket->isOpen()) {
-        return;  // Already connected
+    if (m_cjobSocket && m_cjobSocket->state() != QLocalSocket::UnconnectedState) {
+        return;
     }
     if (m_cjobSocket) {
-        // A previous, closed socket would otherwise leak
         m_cjobSocket->abort();
         m_cjobSocket->deleteLater();
-        m_cjobSocket = nullptr;
     }
+    m_cjobBuffer.clear();
 
     m_cjobSocket = new QLocalSocket(this);
     connect(m_cjobSocket, &QLocalSocket::connected, this, [this]() {
-        qCInfo(cjobClient) << "Connected to C-Job server";
+        appendLog(QStringLiteral("Connected to C-Job."));
         sendRegisterInstance();
-        for (const JobInfo &job : m_queue) {
-            submitToCJob(job.jobId);
+        // All jobs, since C-Job may have been restarted. It ignores the ones it already has
+        for (const JobInfo &job : std::as_const(m_queue)) {
+            if (job.jobId != m_runningQueueJobId) {
+                submitToCJob(job.jobId);
+            }
         }
+        Q_EMIT cjobConnectedChanged();
     });
     connect(m_cjobSocket, &QLocalSocket::disconnected, this, [this]() {
-        qCInfo(cjobClient) << "Disconnected from C-Job server";
-        m_cjobBuffer.clear();
+        m_currentCJobJobId.clear();
+        m_waitingCJobJobId.clear();
+        if (m_cjobEnabled) {
+            appendLog(QStringLiteral("Lost the connection to C-Job. The queued jobs are submitted again when it is back."));
+        }
+        Q_EMIT cjobConnectedChanged();
     });
     connect(m_cjobSocket, &QLocalSocket::readyRead, this, &SliceController::onCJobReadyRead);
 
@@ -5382,22 +5395,17 @@ void SliceController::connectToCJobServer()
 
 void SliceController::disconnectFromCJobServer()
 {
-    if (m_cjobSocket) {
-        m_cjobSocket->close();
-        delete m_cjobSocket;
-        m_cjobSocket = nullptr;
+    if (QLocalSocket *socket = std::exchange(m_cjobSocket, nullptr)) {
+        socket->close();
+        delete socket;
     }
-
-    // Clear current job ID when disconnecting
     m_currentCJobJobId.clear();
+    m_waitingCJobJobId.clear();
+    Q_EMIT cjobConnectedChanged();
 }
 
 void SliceController::sendRegisterInstance()
 {
-    if (!m_cjobSocket || !m_cjobSocket->isOpen()) {
-        return;
-    }
-
     QJsonObject json;
     json[QStringLiteral("type")] = QStringLiteral("register_instance");
     json[QStringLiteral("instance_id")] = QString(QCoreApplication::applicationName() + QLatin1Char('-') + QString::number(QRandomGenerator::global()->generate()));
@@ -5406,7 +5414,7 @@ void SliceController::sendRegisterInstance()
 
 void SliceController::sendJsonToCJob(const QJsonObject &json)
 {
-    if (!m_cjobSocket || !m_cjobSocket->isOpen()) {
+    if (!isCJobConnected()) {
         return;
     }
 
@@ -5418,27 +5426,25 @@ void SliceController::sendJsonToCJob(const QJsonObject &json)
 
 void SliceController::onCJobReadyRead()
 {
-    while (m_cjobSocket && m_cjobSocket->bytesAvailable() > 0) {
-        // Split on bytes and decode whole lines only: a read can end inside a UTF-8 character (å, ä, ö).
-        m_cjobBuffer += m_cjobSocket->readAll();
+    // Split on bytes and decode whole lines only: a read can end inside a UTF-8 character (å, ä, ö).
+    m_cjobBuffer += m_cjobSocket->readAll();
 
-        qsizetype newlinePos;
-        while ((newlinePos = m_cjobBuffer.indexOf('\n')) >= 0) {
-            const QByteArray message = m_cjobBuffer.left(newlinePos);
-            m_cjobBuffer.remove(0, newlinePos + 1);
-
-            if (!message.trimmed().isEmpty()) {
-                processCJobMessage(QString::fromUtf8(message));
-            }
+    qsizetype newline = m_cjobBuffer.indexOf('\n');
+    while (newline >= 0) {
+        const QByteArray message = m_cjobBuffer.left(newline).trimmed();
+        m_cjobBuffer.remove(0, newline + 1);
+        if (!message.isEmpty()) {
+            processCJobMessage(message);
         }
+        newline = m_cjobBuffer.indexOf('\n');
     }
 }
 
-void SliceController::processCJobMessage(const QString &message)
+void SliceController::processCJobMessage(const QByteArray &message)
 {
     qCDebug(cjobClient) << "Received from C-Job:" << message;
 
-    QJsonDocument doc = QJsonDocument::fromJson(message.toUtf8());
+    QJsonDocument doc = QJsonDocument::fromJson(message);
     if (!doc.isObject()) {
         qCWarning(cjobClient) << "Invalid JSON message";
         return;
@@ -5449,238 +5455,19 @@ void SliceController::processCJobMessage(const QString &message)
 
     if (type == QLatin1String("launch_job")) {
         QString jobId = obj[QStringLiteral("job_id")].toString();
-        if (!jobId.isEmpty()) {
-            qCInfo(cjobClient) << "Received launch command from C-Job for job:" << jobId;
-
-            if (running()) {
-                // Starting now would overwrite the job being tracked; fail this one instead
-                appendLog(QStringLiteral("C-Job asked to launch job %1 while another slice is running; refused.").arg(jobId));
-                reportCJobResult(jobId, QStringLiteral("failed"));
-                return;
-            }
-
-            // Retrieve stored parameters by job ID and apply them before launching
-            JobInfo storedParams = retrieveStoredJob(jobId);
-            if (!storedParams.jobId.isEmpty()) {
-                qCInfo(cjobClient) << "Retrieved stored params for job:" << storedParams.jobName;
-                const JobInfo originalJobSettings = captureCurrentJobSettings();
-
-                // Temporarily store current settings to restore after launch
-                QString origInputType = m_inputType;
-                QString origLeftInput = m_leftInput;
-                QString origRightInput = m_rightInput;
-                QString origOutputDirectory = m_outputDirectory;
-                QString origOutputName = m_outputName;
-                bool origStereo = m_stereo;
-                bool origUpsideDown = m_upsideDown;
-                bool origStraightAlpha = m_straightAlpha;
-                bool origWarping = m_warping;
-                bool origBlendMask = m_blendMask;
-                int origStartIndex = m_startIndex;
-                int origStopIndex = m_stopIndex;
-                int origSteps = m_steps;
-                QString origMappingMode = m_mappingMode;
-                double origSurfaceRadius = m_surfaceRadius;
-                double origSurfaceFov = m_surfaceFov;
-                QString origLayerStereoMode = m_layerStereoMode;
-                int origLayerAlpha = m_layerAlpha;
-                bool origLayerRoiEnabled = m_layerRoiEnabled;
-                double origLayerRoiX = m_layerRoiX;
-                double origLayerRoiY = m_layerRoiY;
-                double origLayerRoiWidth = m_layerRoiWidth;
-                double origLayerRoiHeight = m_layerRoiHeight;
-                double origLayerPitch = m_layerPitch;
-                double origLayerYaw = m_layerYaw;
-                double origLayerRoll = m_layerRoll;
-                double origPlaneAzimuth = m_planeAzimuth;
-                double origPlaneElevation = m_planeElevation;
-                double origPlaneRoll = m_planeRoll;
-                double origPlaneDistance = m_planeDistance;
-                double origPlaneHorizontal = m_planeHorizontal;
-                double origPlaneVertical = m_planeVertical;
-                double origPlaneWidth = m_planeWidth;
-                double origPlaneHeight = m_planeHeight;
-                int origPlaneAspectRatio = m_planeAspectRatio;
-                QString origCodec = m_codec;
-                QString origPreset = preset();
-                QString origSoftwarePreset = m_softwarePreset;
-                QString origNvencPreset = m_nvencPreset;
-                QString origLibxTune = m_libxTune;
-                QString origCodecProfiles = m_codecProfiles;
-                QString origCodecTileWidths = m_codecTileWidths;
-                QString origNvencTune = m_nvencTune;
-                bool origNvencHardwareFrames = m_nvencHardwareFrames;
-                int origEncodingBitDepth = m_encodingBitDepth;
-                int origConstantQuality = m_constantQuality;
-                int origCrf = m_crf;
-                int origCq = m_cq;
-                int origQscale = m_qscale;
-                int origFrameRateNum = m_frameRateNum;
-                int origFrameRateDen = m_frameRateDen;
-                QString origParameterFile = m_parameterFile;
-                bool origUseOnlyIframes = m_useOnlyIframes;
-                double origGopSizeSeconds = m_gopSizeSeconds;
-                bool origPreferMatroska = m_preferMatroska;
-                QString origOutputContainerSuffix = outputContainerSuffix();
-                int origMaxEncoderThreads = m_maxEncoderThreads;
-                int origImageBufferingThreadCount = m_imageBufferingThreadCount;
-                int origCaptureGpuSlots = m_captureGpuSlots;
-
-                // Apply stored job parameters
-                setInputType(storedParams.inputType);
-                setLeftInput(storedParams.leftInput);
-                setRightInput(storedParams.rightInput);
-                setOutputDirectory(storedParams.outputDirectory);
-                setOutputName(storedParams.outputName);
-                setStereo(storedParams.stereo);
-                setUpsideDown(storedParams.upsideDown);
-                setStraightAlpha(storedParams.straightAlpha);
-                setWarping(storedParams.warping);
-                setBlendMask(storedParams.blendMask);
-                setStartIndex(storedParams.startIndex);
-                setStopIndex(storedParams.stopIndex);
-                setSteps(storedParams.steps);
-                setMappingMode(storedParams.mappingMode);
-                setSurfaceRadius(storedParams.surfaceRadius);
-                setSurfaceFov(storedParams.surfaceFov);
-                setLayerStereoMode(storedParams.layerStereoMode);
-                setLayerAlpha(storedParams.layerAlpha);
-                setLayerRoiEnabled(storedParams.layerRoiEnabled);
-                setLayerRoiX(storedParams.layerRoiX);
-                setLayerRoiY(storedParams.layerRoiY);
-                setLayerRoiWidth(storedParams.layerRoiWidth);
-                setLayerRoiHeight(storedParams.layerRoiHeight);
-                setLayerPitch(storedParams.layerPitch);
-                setLayerYaw(storedParams.layerYaw);
-                setLayerRoll(storedParams.layerRoll);
-                setPlaneAzimuth(storedParams.planeAzimuth);
-                setPlaneElevation(storedParams.planeElevation);
-                setPlaneRoll(storedParams.planeRoll);
-                setPlaneDistance(storedParams.planeDistance);
-                setPlaneHorizontal(storedParams.planeHorizontal);
-                setPlaneVertical(storedParams.planeVertical);
-                setPlaneWidth(storedParams.planeWidth);
-                setPlaneHeight(storedParams.planeHeight);
-                setPlaneAspectRatio(storedParams.planeAspectRatio);
-                setCodec(storedParams.codec);
-                setPreset(storedParams.preset);
-                setSoftwarePreset(storedParams.softwarePreset);
-                setNvencPreset(storedParams.nvencPreset);
-                setLibxTune(storedParams.libxTune);
-                setCodecProfiles(storedParams.codecProfiles);
-                setCodecTileWidths(storedParams.codecTileWidths);
-                setNvencTune(storedParams.nvencTune);
-                setNvencHardwareFrames(storedParams.nvencHardwareFrames);
-                setEncodingBitDepth(storedParams.encodingBitDepth);
-                setConstantQuality(storedParams.constantQuality);
-                setCrf(storedParams.crf);
-                setCq(storedParams.cq);
-                setQscale(storedParams.qscale);
-                setFrameRateNum(storedParams.frameRateNum);
-                setFrameRateDen(storedParams.frameRateDen);
-                setParameterFile(storedParams.parameterFile);
-                setUseOnlyIframes(storedParams.useOnlyIframes);
-                setGopSizeSeconds(storedParams.gopSizeSeconds);
-                setPreferMatroska(storedParams.preferMatroska);
-                setOutputContainerSuffix(storedParams.outputContainerSuffix);
-                setMaxEncoderThreads(storedParams.maxEncoderThreads);
-                setImageBufferingThreadCount(storedParams.imageBufferingThreadCount);
-                setCaptureGpuSlots(storedParams.captureGpuSlots);
-
-                // Apply settings omitted by the legacy per-property block before launch.
-                applyJobSettings(storedParams);
-
-                // Launch the slice with stored job parameters
-                // The job belongs to the queue entry with the same ID, if this instance queued it
-                startTrackedLaunch(queueIndexOf(jobId) >= 0 ? jobId : QString(), jobId);
-
-                // Restore original settings after launch (queued to avoid signal conflicts)
-                QMetaObject::invokeMethod(this, [this, origLeftInput, origRightInput, origOutputDirectory, origOutputName,
-                    origInputType, origStereo, origUpsideDown, origStraightAlpha, origWarping, origBlendMask,
-                    origStartIndex, origStopIndex, origSteps, origMappingMode,
-                    origSurfaceRadius, origSurfaceFov, origLayerStereoMode, origLayerAlpha,
-                    origLayerRoiEnabled, origLayerRoiX, origLayerRoiY, origLayerRoiWidth, origLayerRoiHeight,
-                    origLayerPitch, origLayerYaw, origLayerRoll,
-                    origPlaneAzimuth, origPlaneElevation, origPlaneRoll,
-                    origPlaneDistance, origPlaneHorizontal, origPlaneVertical,
-                    origPlaneWidth, origPlaneHeight, origPlaneAspectRatio,
-                    origCodec, origPreset, origSoftwarePreset, origNvencPreset,
-                    origLibxTune, origCodecProfiles, origCodecTileWidths, origNvencTune, origNvencHardwareFrames,
-                    origEncodingBitDepth, origConstantQuality,
-                    origCrf, origCq, origQscale,
-                    origFrameRateNum, origFrameRateDen, origParameterFile,
-                    origUseOnlyIframes, origGopSizeSeconds, origPreferMatroska,
-                    origOutputContainerSuffix, origMaxEncoderThreads,
-                    origImageBufferingThreadCount, origCaptureGpuSlots, originalJobSettings]() {
-                    setInputType(origInputType);
-                    setLeftInput(origLeftInput);
-                    setRightInput(origRightInput);
-                    setOutputDirectory(origOutputDirectory);
-                    setOutputName(origOutputName);
-                    setStereo(origStereo);
-                    setUpsideDown(origUpsideDown);
-                    setStraightAlpha(origStraightAlpha);
-                    setWarping(origWarping);
-                    setBlendMask(origBlendMask);
-                    setStartIndex(origStartIndex);
-                    setStopIndex(origStopIndex);
-                    setSteps(origSteps);
-                    setMappingMode(origMappingMode);
-                    setSurfaceRadius(origSurfaceRadius);
-                    setSurfaceFov(origSurfaceFov);
-                    setLayerStereoMode(origLayerStereoMode);
-                    setLayerAlpha(origLayerAlpha);
-                    setLayerRoiEnabled(origLayerRoiEnabled);
-                    setLayerRoiX(origLayerRoiX);
-                    setLayerRoiY(origLayerRoiY);
-                    setLayerRoiWidth(origLayerRoiWidth);
-                    setLayerRoiHeight(origLayerRoiHeight);
-                    setLayerPitch(origLayerPitch);
-                    setLayerYaw(origLayerYaw);
-                    setLayerRoll(origLayerRoll);
-                    setPlaneAzimuth(origPlaneAzimuth);
-                    setPlaneElevation(origPlaneElevation);
-                    setPlaneRoll(origPlaneRoll);
-                    setPlaneDistance(origPlaneDistance);
-                    setPlaneHorizontal(origPlaneHorizontal);
-                    setPlaneVertical(origPlaneVertical);
-                    setPlaneWidth(origPlaneWidth);
-                    setPlaneHeight(origPlaneHeight);
-                    setPlaneAspectRatio(origPlaneAspectRatio);
-                    setCodec(origCodec);
-                    setPreset(origPreset);
-                    setSoftwarePreset(origSoftwarePreset);
-                    setNvencPreset(origNvencPreset);
-                    setLibxTune(origLibxTune);
-                    setCodecProfiles(origCodecProfiles);
-                    setCodecTileWidths(origCodecTileWidths);
-                    setNvencTune(origNvencTune);
-                    setNvencHardwareFrames(origNvencHardwareFrames);
-                    setEncodingBitDepth(origEncodingBitDepth);
-                    setConstantQuality(origConstantQuality);
-                    setCrf(origCrf);
-                    setCq(origCq);
-                    setQscale(origQscale);
-                    setFrameRateNum(origFrameRateNum);
-                    setFrameRateDen(origFrameRateDen);
-                    setParameterFile(origParameterFile);
-                    setUseOnlyIframes(origUseOnlyIframes);
-                    setGopSizeSeconds(origGopSizeSeconds);
-                    setPreferMatroska(origPreferMatroska);
-                    setOutputContainerSuffix(origOutputContainerSuffix);
-                    setMaxEncoderThreads(origMaxEncoderThreads);
-                    setImageBufferingThreadCount(origImageBufferingThreadCount);
-                    setCaptureGpuSlots(origCaptureGpuSlots);
-                    applyJobSettings(originalJobSettings);
-                }, Qt::QueuedConnection);
-            } else {
-                // A job this instance never queued has no stored settings. Rendering it with
-                // whatever the UI currently shows would produce the wrong output, so refuse it
-                qCWarning(cjobClient) << "No stored parameters found for job:" << jobId;
-                appendLog(QStringLiteral("C-Job asked to launch unknown job %1; refused.").arg(jobId));
-                reportCJobResult(jobId, QStringLiteral("failed"));
-            }
+        if (jobId.isEmpty()) {
+            return;
         }
+        qCInfo(cjobClient) << "Received launch command from C-Job for job:" << jobId;
+
+        if (running()) {
+            // C-Job runs one job at a time, so it waits for this one meanwhile
+            m_waitingCJobJobId = jobId;
+            appendLog(QStringLiteral("Queue job '%1' was started by C-Job and waits for the current run to finish.")
+                .arg(retrieveStoredJob(jobId).jobName));
+            return;
+        }
+        launchCJobJob(jobId);
     } else if (type == QLatin1String("job_complete")) {
         QString jobId = obj[QStringLiteral("job_id")].toString();
         qCInfo(cjobClient) << "Job completed in C-Job:" << jobId;
@@ -5688,6 +5475,35 @@ void SliceController::processCJobMessage(const QString &message)
         // Clean up stored job parameters after completion
         m_storedJobs.remove(jobId);
     }
+}
+
+void SliceController::launchCJobJob(const QString &jobId)
+{
+    // A job this instance never queued has no stored settings. Rendering it with
+    // whatever the UI currently shows would produce the wrong output, so refuse it
+    const JobInfo storedParams = retrieveStoredJob(jobId);
+    if (storedParams.jobId.isEmpty()) {
+        appendLog(QStringLiteral("C-Job asked to launch unknown job %1; refused.").arg(jobId));
+        reportCJobResult(jobId, QStringLiteral("failed"));
+        return;
+    }
+
+    qCInfo(cjobClient) << "Launching stored job:" << storedParams.jobName;
+    // The job belongs to the queue entry with the same ID, if this instance queued it
+    launchStoredJob(storedParams, queueIndexOf(jobId) >= 0 ? jobId : QString(), jobId);
+}
+
+// A job that C-Job started during another run begins when that run is over
+void SliceController::launchWaitingCJobJob()
+{
+    if (m_waitingCJobJobId.isEmpty()) {
+        return;
+    }
+    QMetaObject::invokeMethod(this, [this]() {
+        if (!running() && !m_waitingCJobJobId.isEmpty()) {
+            launchCJobJob(std::exchange(m_waitingCJobJobId, QString()));
+        }
+    }, Qt::QueuedConnection);
 }
 
 bool SliceController::isCJobEnabled() const
@@ -5704,11 +5520,15 @@ void SliceController::setCJobEnabled(bool enabled)
     m_cjobEnabled = enabled;
 
     if (m_cjobEnabled) {
+        setInternalQueueRunning(false);  // C-Job starts the jobs from now on
         connectToCJobServer();
+        if (!isCJobConnected()) {
+            appendLog(QStringLiteral("C-Job is not running. The queued jobs are submitted when it starts."));
+        }
+        m_cjobReconnectTimer.start();
     } else {
+        m_cjobReconnectTimer.stop();
         disconnectFromCJobServer();
-        // Clear current job ID when disabling C-Job
-        m_currentCJobJobId.clear();
     }
 
     Q_EMIT cjobEnabledChanged();
@@ -5716,7 +5536,7 @@ void SliceController::setCJobEnabled(bool enabled)
 
 bool SliceController::isCJobConnected() const
 {
-    return m_cjobSocket && m_cjobSocket->isOpen();
+    return m_cjobSocket && m_cjobSocket->state() == QLocalSocket::ConnectedState;
 }
 
 QStringList SliceController::internalQueuedJobs() const
@@ -6378,8 +6198,9 @@ void SliceController::queueJob()
     Q_EMIT internalQueueChanged();
     Q_EMIT runningJobIndexChanged();
 
-    // If C-Job is enabled, submit to server (only job ID + name)
-    if (m_cjobEnabled && m_cjobSocket && m_cjobSocket->isOpen()) {
+    // If C-Job is enabled, submit to server (only job ID + name). Without a connection the job is
+    // submitted when there is one
+    if (isCJobConnected()) {
         submitToCJob(jobId);
     }
 }
@@ -6508,7 +6329,7 @@ bool SliceController::cancelQueuedJobEdit()
 
 bool SliceController::submitToCJob(const QString &jobId)
 {
-    if (!m_cjobSocket || !m_cjobSocket->isOpen()) {
+    if (!isCJobConnected()) {
         qCWarning(cjobClient) << "Cannot submit to C-Job: not connected";
         return false;
     }
@@ -6558,7 +6379,14 @@ void SliceController::launchJobAtQueueIndex(int index)
         return;
     }
 
-    JobInfo info = m_queue[index];
+    const JobInfo info = m_queue[index];
+    qCInfo(cjobClient) << "Launching queued job at index" << index << ":" << info.jobName;
+    launchStoredJob(info, info.jobId, QString());
+}
+
+// Runs a job with its own settings, then restores the ones shown in the window
+void SliceController::launchStoredJob(const JobInfo &info, const QString &queueJobId, const QString &cjobJobId)
+{
     const JobInfo originalJobSettings = captureCurrentJobSettings();
 
     // Temporarily store current settings
@@ -6683,13 +6511,11 @@ void SliceController::launchJobAtQueueIndex(int index)
     setImageBufferingThreadCount(info.imageBufferingThreadCount);
     setCaptureGpuSlots(info.captureGpuSlots);
 
-    qCInfo(cjobClient) << "Launching queued job at index" << index << ":" << info.jobName;
-
     // Apply settings omitted by the legacy per-property block before launch.
     applyJobSettings(info);
 
     // Launch the slice with job parameters, tracked by job ID
-    startTrackedLaunch(info.jobId, QString());
+    startTrackedLaunch(queueJobId, cjobJobId);
 
     // Restore original settings after launch
     QMetaObject::invokeMethod(this, [this, origLeftInput, origRightInput, origOutputDirectory, origOutputName,

@@ -8,7 +8,7 @@
 #ifndef CSLICE_SLICEQUEUEMODEL_H
 #define CSLICE_SLICEQUEUEMODEL_H
 
-#include "jobqueuemodel.h"
+#include "cjob/src/jobqueue/jobqueuemodel.h"
 
 class SliceQueueModel : public JobQueueModel {
     Q_OBJECT
