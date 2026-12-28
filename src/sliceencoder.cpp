@@ -601,6 +601,7 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
 
     AVDictionary *opts = nullptr;
     av_dict_set(&opts, "write_tmcd", "1", 0);
+    av_dict_set(&opts, "update", "1", 0); // a still image is one file without a number pattern
     ret = avformat_write_header(m_formatContext, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
@@ -798,11 +799,15 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     int width,
     int height,
     const unsigned char *bgrPixels,
+    int quality,
     const std::filesystem::path &parameterFile)
 {
     SliceEncoder encoder;
     encoder.setDesiredCodec(codec);
     encoder.setFrameRate(1, 1);
+    if (codec == AV_CODEC_ID_MJPEG) {
+        encoder.setConstantQuality(quality);
+    }
     encoder.setParameterFile(parameterFile);
     encoder.setInputPixelFormat(AV_PIX_FMT_BGR24);
     if (!encoder.init(filename, width, height, 1)) {

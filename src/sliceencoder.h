@@ -110,11 +110,13 @@ public:
     bool usingNvencHardwareFrames() const;
     bool nvencHardwareFramesRequestedByUser() const;
 
+    // The quality (QScale, 1..31) is only used by JPEG.
     static bool encodeStill(const std::filesystem::path &filename,
         AVCodecID codec,
         int width,
         int height,
         const unsigned char *bgrPixels,
+        int quality,
         const std::filesystem::path &parameterFile = {});
 
 private:

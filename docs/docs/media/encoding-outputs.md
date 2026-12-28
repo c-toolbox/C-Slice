@@ -33,7 +33,7 @@ Quality controls depend on codec. Lower values give higher quality in every case
 | --- | --- | --- |
 | H.264, H.265 | **CRF** | 0–51 |
 | H.264 NVENC, H.265 NVENC | **CQ** | 0–51 |
-| MPEG-1, MPEG-2, MPEG-4 | **QScale** | 1–31 |
+| MPEG-1, MPEG-2, MPEG-4, JPEG | **QScale** | 1–31 |
 | VP8, VP9 | **QScale** (used as CRF) | 0–63 |
 | ProRes | **QScale** (fixed quantiser; `0` sizes frames from the profile) | 0–64 |
 | APV | **QP** | 0–63 |

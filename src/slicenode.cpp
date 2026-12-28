@@ -1567,6 +1567,7 @@ void postDraw()
                     output.resolution().x,
                     output.resolution().y,
                     output.pixels().data(),
+                    windowEncoding.settings.constantQuality,
                     windowEncoding.settings.parameterFile))
             {
                 std::cerr << std::format("Failed to write image output '{}'\n", CSlice::pathToUtf8(frameOutput));
