@@ -11,9 +11,11 @@
 #include "slicemedialoader.h"
 #include "mpvvideo.h"
 
+#include <chrono>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace CSlice {
 
@@ -29,6 +31,7 @@ public:
         const SliceRenderOptions &renderOptions,
         std::string *errorMessage = nullptr) override;
 
+    bool setWorkSignal(WorkSignal *signal) override;
     void startLoading() override;
     void setPaused(bool paused) override;
     void resetLoadingFromFrame(int frameIndex) override;
@@ -75,18 +78,20 @@ private:
         int stop = 0;
         int step = 1;
         int direction = 1;
-        int currentFrameIndex = 0;
+        int shownFrame = -1;               // The frame in the texture
+        std::optional<int> requestedFrame; // The frame that mpv is working on
+        std::chrono::steady_clock::time_point requestedAt;
+        bool seekNext = true;              // mpv may not be at the shown frame
         int loadedFrameCount = 0;
         int totalFrameCount = 0;
         bool initialized = false;
-        bool loaded = false;
-        bool needsRender = true;
     };
 
     static void applyRenderOptions(SliceLayer &layer, const SliceRenderOptions &options);
 
     void destroySource(SourceState &source);
-    void renderSource(SourceState &source);
+    void requestFrame(SourceState &source, int frameIndex);
+    void takeRequestedFrame(SourceState &source, int frameIndex);
     int clampFrameIndex(const SourceState &source, int frameIndex) const;
     int sequenceOffsetForFrame(const SourceState &source, int frameIndex) const;
     double timestampForFrame(const SourceState &source, int frameIndex) const;

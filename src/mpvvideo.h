@@ -14,13 +14,16 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
 
 namespace CSlice {
+
+class WorkSignal;
 
 // Self-contained libmpv render-to-texture pipeline.
 //
@@ -116,14 +119,26 @@ public:
     void startEventLoop();
     void stopEventLoop();
 
-    // Issues a frame-step command to mpv on the event loop thread for prefetching
-    // the next frame. This allows decoding to happen in parallel with other
-    // operations (slicing, encoding). Returns false if mpv handle is unavailable.
-    bool advanceNextFrameAsync();
+    // For slicing: every frame that is asked for is shown, no matter when it is
+    // taken, and without waiting for the time at which it would be played.
+    // Must be called before initializeMpv().
+    void setFrameExact(bool enabled) { m_frameExact = enabled; }
 
-    // Queues a time-position seek asynchronously. Useful for seeking ahead to
-    // the next frame's timestamp while the current frame is being processed.
-    void queueTimeSeek(double seconds);
+    // Asks for one frame and returns at once, so that mpv decodes it in parallel
+    // with other operations (slicing, encoding). Needs setFrameExact() and the
+    // event loop. Ask for the next frame only when requestState() has returned
+    // something else than Pending.
+    void requestNextFrame();
+    void requestFrameAt(double seconds);
+
+    enum class RequestState { Pending, Ready, EndOfVideo };
+
+    // Whether render() would draw the requested frame now. Requires the OpenGL
+    // context that render() is called with.
+    RequestState requestState();
+
+    // Notified from other threads when requestState() may have changed.
+    void setWorkSignal(WorkSignal *signal) { m_workSignal = signal; }
 
     // Accessors.
     mpv_handle* handle() const { return m_handle; }
@@ -147,6 +162,10 @@ private:
     void eventLoopWorker();
     void processEvents();
     void handleEvent(mpv_event *event);
+
+    void startRequest(bool seek, const char **arguments);
+    void finishStepRequest();
+    void notifyWorkSignal();
 
     bool createRenderContext(std::string *errorMessage);
     void createTextureAndFbo(int width, int height);
@@ -172,8 +191,20 @@ private:
     std::unique_ptr<std::thread> m_eventThread;
     std::atomic<bool> m_eventThreadRunning{false};
     std::atomic<bool> m_eventThreadTerminate{false};
-    std::mutex m_commandMutex;  // Protects async command queue
-    std::queue<std::pair<std::string, double>> m_asyncCommands;  // {type, value}
+    // The frame that was last asked for
+    struct FrameRequest {
+        std::uint64_t id = 0;
+        bool seek = false;
+        bool accepted = false;    // mpv has carried out the command
+        bool seekStarted = false; // mpv has dropped the frames from before the seek
+        bool finished = false;    // mpv has passed the frame on, or there is none
+        bool endOfVideo = false;
+        std::chrono::steady_clock::time_point finishedAt;
+    };
+    bool m_frameExact = false;
+    std::mutex m_requestMutex; // Protects m_request
+    FrameRequest m_request;
+    std::atomic<WorkSignal*> m_workSignal{nullptr};
 
     double m_fps = 0.0;
     double m_duration = 0.0;

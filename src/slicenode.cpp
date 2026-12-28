@@ -1203,10 +1203,6 @@ void initOpenGL(GLFWwindow *)
     SliceRenderer->configureWarping(warpWindowConfigs);
     SliceRenderer->setStraightAlphaOutput(job.straightAlpha);
     SliceRenderer->initializeGL(job.surfaceRadius, job.surfaceFov);
-
-    if (sliceLoader) {
-        sliceLoader->initializeGL();
-    }
     totalFrames = expectedFrameCount(job);
 }
 
@@ -1729,6 +1725,7 @@ bool prepareSliceLoader()
     }
 
     loaderSignalsWork = sliceLoader->setWorkSignal(&workSignal);
+    sliceLoader->initializeGL();
     sliceLoader->startLoading();
     diagnostics::start();
     std::cout << std::format("{} loader using {} worker thread-owned texture slot(s), requested {}\n",

@@ -136,7 +136,6 @@ bool SliceVideoLoader::addSource(const SliceSourceOptions &sourceOptions,
     source.stop = std::clamp(sourceOptions.stop, 0, std::max(0, source.metadata.frameCount - 1));
     source.step = std::max(1, sourceOptions.step);
     source.direction = source.stop >= source.start ? 1 : -1;
-    source.currentFrameIndex = source.start;
     source.totalFrameCount = std::max(1, (std::abs(source.stop - source.start) / source.step) + 1);
 
     source.currentLayer.width = source.metadata.width;
@@ -156,6 +155,7 @@ bool SliceVideoLoader::addSource(const SliceSourceOptions &sourceOptions,
         decodingMode = MpvVideo::DecodingMode::Hybrid;
     }
     source.video->setDecodingMode(decodingMode);
+    source.video->setFrameExact(true);
 
     // For Hybrid mode: left eye uses hardware, right eye uses software
     if (decodingMode == MpvVideo::DecodingMode::Hybrid) {
@@ -171,14 +171,20 @@ bool SliceVideoLoader::addSource(const SliceSourceOptions &sourceOptions,
         return false;
     }
     source.video->setFlipY(source.currentLayer.flipY);
-    {
-        const double timestamp = timestampForFrame(source, source.currentFrameIndex);
-        source.video->setTimePosition(timestamp);
-    }
 
     m_sources.push_back(std::move(source));
     if (m_sources.size() == 1) {
         m_currentFrameIndex = m_sources.front().start;
+    }
+    return true;
+}
+
+bool SliceVideoLoader::setWorkSignal(WorkSignal *signal)
+{
+    for (SourceState &source : m_sources) {
+        if (source.video) {
+            source.video->setWorkSignal(signal);
+        }
     }
     return true;
 }
@@ -195,16 +201,8 @@ void SliceVideoLoader::setPaused(bool paused)
 
 void SliceVideoLoader::resetLoadingFromFrame(int frameIndex)
 {
+    // uploadPendingTextures() asks for the frame when it is not the one in the texture.
     m_currentFrameIndex = frameIndex;
-    for (SourceState &source : m_sources) {
-        source.currentFrameIndex = clampFrameIndex(source, frameIndex);
-        source.needsRender = true;
-        source.loaded = false;
-        double timestamp = timestampForFrame(source, source.currentFrameIndex);
-        if (source.video) {
-            source.video->setTimePosition(timestamp);
-        }
-    }
 }
 
 void SliceVideoLoader::initializeGL()
@@ -229,7 +227,6 @@ void SliceVideoLoader::initializeGL()
         source.currentLayer.textureId = source.video->textureId();
         source.currentLayer.textureReady = false;
         source.initialized = true;
-        source.needsRender = true;
     }
 }
 
@@ -246,70 +243,31 @@ void SliceVideoLoader::uploadPendingTextures(int frameIndex, bool)
     if (!m_started || m_paused) {
         return;
     }
-    // Issue seek/step commands to all sources before rendering any of them so
-    // that the hardware video decoder can work on all streams in parallel while
-    // we block on each render call in turn.
+    // Ask for the frames of all sources before waiting for one of them, so that they are
+    // decoded in parallel.
     for (SourceState &source : m_sources) {
-        if (!source.video) {
-            continue;
-        }
-        const int clampedFrame = clampFrameIndex(source, frameIndex);
-        if (source.currentFrameIndex != clampedFrame) {
-            const bool nextFrame = clampedFrame == source.currentFrameIndex + (source.step * source.direction);
-            source.currentFrameIndex = clampedFrame;
-            source.needsRender = true;
-            source.loaded = false;
-            if (nextFrame) {
-                source.video->frameStep();
-            }
-            else {
-                double timestamp = timestampForFrame(source, source.currentFrameIndex);
-                source.video->setTimePosition(timestamp);
-            }
-        }
+        requestFrame(source, clampFrameIndex(source, frameIndex));
     }
     for (SourceState &source : m_sources) {
-        if (!source.video) {
-            continue;
-        }
-        if (source.needsRender) {
-            renderSource(source);
-        }
+        takeRequestedFrame(source, clampFrameIndex(source, frameIndex));
     }
 }
 
 void SliceVideoLoader::advanceFrames()
 {
-    for (SourceState &source : m_sources) {
-        if (source.video) {
-            source.video->frameStep();
-            source.needsRender = true;
-            source.loaded = false;
-        }
-    }
+    // The next frame is requested as soon as the current one has been rendered.
 }
 
-bool SliceVideoLoader::showFrame(int frameIndex, bool allowFailedFrames)
+bool SliceVideoLoader::showFrame(int frameIndex, bool)
 {
     uploadPendingTextures(frameIndex, true);
-    bool allReady = !m_sources.empty();
-    int loaded = 0;
-    for (SourceState &source : m_sources) {
-        allReady = allReady && source.currentLayer.textureReady;
-        if (source.currentLayer.textureReady) {
-            ++loaded;
+    for (const SourceState &source : m_sources) {
+        if (source.shownFrame != clampFrameIndex(source, frameIndex)) {
+            return false;
         }
     }
-    if (allReady) {
-        m_currentFrameIndex = frameIndex;
-    }
-    // When the caller says failed/missing frames are acceptable, treat partially-loaded
-    // output as success so slicing is not stalled by a problematic right-eye source.
-    if (allowFailedFrames && loaded > 0) {
-        m_currentFrameIndex = frameIndex;
-        return true;
-    }
-    return allReady || loaded > 0;
+    m_currentFrameIndex = frameIndex;
+    return !m_sources.empty();
 }
 
 void SliceVideoLoader::releaseFrame(int)
@@ -494,28 +452,61 @@ void SliceVideoLoader::destroySource(SourceState &source)
     source.currentLayer.textureReady = false;
 }
 
-void SliceVideoLoader::renderSource(SourceState &source)
+// Does nothing while mpv is still working on another frame.
+void SliceVideoLoader::requestFrame(SourceState &source, int frameIndex)
 {
-    if (!source.video) {
+    if (!source.initialized || source.requestedFrame || source.shownFrame == frameIndex) {
         return;
     }
 
-    source.video->render();
+    if (!source.seekNext && frameIndex == source.shownFrame + 1) {
+        source.video->requestNextFrame();
+    }
+    else {
+        source.video->requestFrameAt(timestampForFrame(source, frameIndex));
+    }
+    source.requestedFrame = frameIndex;
+    source.requestedAt = std::chrono::steady_clock::now();
+    source.seekNext = false;
+}
 
-    source.currentLayer.textureId = source.video->textureId();
-    source.currentLayer.textureReady = true;
-    source.loaded = true;
-    source.needsRender = false;
-    source.loadedFrameCount = std::max(source.loadedFrameCount, sequenceOffsetForFrame(source, source.currentFrameIndex) + 1);
+void SliceVideoLoader::takeRequestedFrame(SourceState &source, int frameIndex)
+{
+    // The texture is still in use when the frame was requested in advance.
+    if (!source.requestedFrame || source.shownFrame == frameIndex) {
+        return;
+    }
 
-    // After rendering the current frame (and after the mpv texture has been
-    // rendered), queue a frame-step on the event loop thread so that decoding
-    // of the next frame happens in parallel with other operations (slicing,
-    // encoding, OpenGL readback). If other operations have already triggered
-    // this decode via the render update callback, advanceNextFrameAsync is
-    // still safe to call -- it simply queues another frame-step that mpv will
-    // execute when the current frame is consumed.
-    source.video->advanceNextFrameAsync();
+    // Seeking in a video with few keyframes can take many seconds.
+    constexpr auto maxWait = std::chrono::seconds(60);
+    switch (source.video->requestState()) {
+    case MpvVideo::RequestState::Pending:
+        if (std::chrono::steady_clock::now() - source.requestedAt < maxWait) {
+            return;
+        }
+        m_failures.push_back({ source.input, std::format("No image received for frame {}", *source.requestedFrame) });
+        source.seekNext = true;
+        break;
+    case MpvVideo::RequestState::Ready:
+        source.video->render();
+        source.currentLayer.textureId = source.video->textureId();
+        source.currentLayer.textureReady = true;
+        break;
+    case MpvVideo::RequestState::EndOfVideo:
+        // The video has fewer frames than expected. Its last frame stays visible.
+        source.seekNext = true;
+        break;
+    }
+
+    source.shownFrame = *source.requestedFrame;
+    source.requestedFrame.reset();
+    source.loadedFrameCount = std::max(source.loadedFrameCount, sequenceOffsetForFrame(source, source.shownFrame) + 1);
+
+    // Another frame than the requested one is needed after a pause. Otherwise, let mpv decode
+    // the next frame while this one is sliced and encoded.
+    requestFrame(source, source.shownFrame == frameIndex
+        ? clampFrameIndex(source, frameIndex + source.step * source.direction)
+        : frameIndex);
 }
 
 int SliceVideoLoader::clampFrameIndex(const SourceState &source, int frameIndex) const

@@ -7,6 +7,7 @@
 
 #include "mpvvideo.h"
 #include "ffmpegprobe.h"
+#include "worksignal.h"
 
 #include <sgct/opengl.h>
 
@@ -164,7 +165,14 @@ bool MpvVideo::initializeMpv(std::string* errorMessage)
     setOptionString(m_handle, "pause", "yes", &optionError);
     setOptionString(m_handle, "idle", "yes", &optionError);
     setOptionString(m_handle, "audio", "no", &optionError);
-    setDecodingMode(m_decodingMode);
+    if (m_frameExact) {
+        setOptionString(m_handle, "untimed", "yes", &optionError);
+        setOptionString(m_handle, "framedrop", "no", &optionError);
+        // Seeking back has to work after the last frame as well.
+        setOptionString(m_handle, "keep-open", "yes", &optionError);
+    }
+    // Not setDecodingMode(), which would undo setHybridRightEye().
+    setOptionString(m_handle, "hwdec", m_softwareRendering ? "no" : "auto", &optionError);
 
     const int result = mpv_initialize(m_handle);
     if (result < 0) {
@@ -315,7 +323,8 @@ bool MpvVideo::createRenderContext(std::string *errorMessage)
     }
 
     mpv_opengl_init_params glInitParams { getProcAddress };
-    int advancedControl = m_advancedControl;
+    // Advanced control only works when this thread never waits for mpv, but load() and render() do.
+    int advancedControl = m_frameExact ? 0 : m_advancedControl;
     mpv_render_param renderParams[] = {
         { MPV_RENDER_PARAM_API_TYPE, const_cast<char*>(MPV_RENDER_API_TYPE_OPENGL) },
         { MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &glInitParams },
@@ -435,9 +444,11 @@ void MpvVideo::render()
 
     mpv_opengl_fbo fbo { static_cast<int>(m_framebufferId), renderWidth, renderHeight, GL_RGBA16F };
     int flipY = m_flipY ? 0 : 1;
+    int waitForPlaybackTime = m_frameExact ? 0 : 1;
     mpv_render_param renderParams[] = {
         { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
         { MPV_RENDER_PARAM_FLIP_Y, &flipY },
+        { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &waitForPlaybackTime },
         { MPV_RENDER_PARAM_INVALID, nullptr }
     };
     mpv_render_context_render(m_renderContext, renderParams);
@@ -523,7 +534,16 @@ void MpvVideo::onRenderUpdate(void *context)
     if (!context) {
         return;
     }
-    static_cast<MpvVideo*>(context)->m_needsRender = true;
+    MpvVideo *video = static_cast<MpvVideo*>(context);
+    video->m_needsRender = true;
+    video->notifyWorkSignal();
+}
+
+void MpvVideo::notifyWorkSignal()
+{
+    if (WorkSignal *signal = m_workSignal) {
+        signal->notify();
+    }
 }
 
 // ---- Event loop thread implementation ----
@@ -592,17 +612,7 @@ void MpvVideo::processEvents()
         handleEvent(event);
     }
 
-    // Process any queued async commands from the main thread
-    std::lock_guard<std::mutex> lock(m_commandMutex);
-    while (!m_asyncCommands.empty()) {
-        auto& [cmdType, cmdValue] = m_asyncCommands.front();
-        if (cmdType == "frame-step") {
-            mpv_command_string(m_handle, "frame-step");
-        } else if (cmdType == "seek") {
-            mpv_set_property(m_handle, "time-pos", MPV_FORMAT_DOUBLE, &cmdValue);
-        }
-        m_asyncCommands.pop();
-    }
+    finishStepRequest();
 }
 
 void MpvVideo::handleEvent(mpv_event *event)
@@ -619,15 +629,36 @@ void MpvVideo::handleEvent(mpv_event *event)
     }
 
     case MPV_EVENT_VIDEO_RECONFIG: {
-        // Video dimensions may have changed
-        std::int64_t w = 0, h = 0;
-        if (mpv_get_property(m_handle, "dwidth", MPV_FORMAT_INT64, &w) >= 0 &&
-            mpv_get_property(m_handle, "dheight", MPV_FORMAT_INT64, &h) >= 0 &&
-            w > 0 && h > 0) {
-            m_fboWidth = static_cast<int>(w);
-            m_fboHeight = static_cast<int>(h);
-            m_needsRender = true;
+        // Video dimensions may have changed. render() compares them with the size of the
+        // texture, which belongs to the thread that calls it.
+        m_needsRender = true;
+        break;
+    }
+
+    case MPV_EVENT_COMMAND_REPLY: {
+        std::lock_guard lock(m_requestMutex);
+        if (event->reply_userdata == m_request.id) {
+            m_request.accepted = true;
+            if (event->error < 0) {
+                m_request.finished = true;
+                m_request.endOfVideo = true;
+            }
         }
+        break;
+    }
+
+    case MPV_EVENT_SEEK: {
+        std::lock_guard lock(m_requestMutex);
+        m_request.seekStarted = m_request.seek;
+        break;
+    }
+
+    case MPV_EVENT_PLAYBACK_RESTART: {
+        {
+            std::lock_guard lock(m_requestMutex);
+            m_request.finished = m_request.finished || m_request.seekStarted;
+        }
+        notifyWorkSignal();
         break;
     }
 
@@ -680,27 +711,118 @@ void MpvVideo::handleEvent(mpv_event *event)
     }
 }
 
-bool MpvVideo::advanceNextFrameAsync()
+void MpvVideo::requestNextFrame()
 {
-    if (!m_handle || !m_eventThreadRunning) {
-        return false;
-    }
-
-    // Queue frame-step command for the event loop thread to execute
-    std::lock_guard<std::mutex> lock(m_commandMutex);
-    m_asyncCommands.push({"frame-step", 0.0});
-    return true;
+    const char *arguments[] = { "frame-step", nullptr };
+    startRequest(false, arguments);
 }
 
-void MpvVideo::queueTimeSeek(double seconds)
+void MpvVideo::requestFrameAt(double seconds)
 {
-    if (!m_handle || !m_eventThreadRunning) {
+    const std::string position = std::format("{:.6f}", std::max(0.0, seconds));
+    const char *arguments[] = { "seek", position.c_str(), "absolute+exact", nullptr };
+    startRequest(true, arguments);
+}
+
+void MpvVideo::startRequest(bool seek, const char **arguments)
+{
+    if (!m_handle) {
         return;
     }
 
-    // Queue time seek command for the event loop thread to execute
-    std::lock_guard<std::mutex> lock(m_commandMutex);
-    m_asyncCommands.push({"seek", seconds});
+    std::lock_guard lock(m_requestMutex);
+    m_request = FrameRequest { .id = m_request.id + 1, .seek = seek };
+    // mpv_command() would wait while mpv is busy decoding.
+    if (mpv_command_async(m_handle, m_request.id, arguments) < 0) {
+        m_request.finished = true;
+        m_request.endOfVideo = true;
+    }
+}
+
+// mpv has no event for a finished step. It pauses again as soon as it has passed the frame on.
+void MpvVideo::finishStepRequest()
+{
+    {
+        std::lock_guard lock(m_requestMutex);
+        if (m_request.seek || !m_request.accepted || m_request.finished) {
+            return;
+        }
+    }
+
+    // Other threads may wait for the lock, so don't hold it while waiting for mpv.
+    int paused = 0;
+    if (mpv_get_property(m_handle, "pause", MPV_FORMAT_FLAG, &paused) < 0 || !paused) {
+        return;
+    }
+    int endOfVideo = 0;
+    if (mpv_get_property(m_handle, "eof-reached", MPV_FORMAT_FLAG, &endOfVideo) < 0) {
+        endOfVideo = 1; // Nothing is loaded any more
+    }
+
+    {
+        // The next request may have been made in the meantime, but not carried out by mpv: this
+        // thread has not seen the reply.
+        std::lock_guard lock(m_requestMutex);
+        if (m_request.seek || !m_request.accepted) {
+            return;
+        }
+        m_request.finished = true;
+        m_request.finishedAt = std::chrono::steady_clock::now();
+        m_request.endOfVideo = endOfVideo != 0;
+    }
+    notifyWorkSignal();
+}
+
+MpvVideo::RequestState MpvVideo::requestState()
+{
+    if (!m_renderContext) {
+        return RequestState::EndOfVideo;
+    }
+
+    FrameRequest request;
+    {
+        std::lock_guard lock(m_requestMutex);
+        request = m_request;
+    }
+
+    mpv_render_context_update(m_renderContext);
+    mpv_render_frame_info info {};
+    mpv_render_context_get_info(m_renderContext, { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info });
+    const bool frameWaiting = (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) != 0;
+    // The flags alone are not enough: when nobody has taken a frame in time, mpv draws it again
+    // without setting them. Only new frames have a time at which they are due.
+    const bool redraw = info.target_time == 0 ||
+        (info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT)) != 0;
+    const bool beforeSeek = request.seek && !request.seekStarted;
+    if (frameWaiting && !redraw && !beforeSeek) {
+        return RequestState::Ready;
+    }
+    if (frameWaiting) {
+        // An older frame. The requested one only comes after it.
+        int skip = 1;
+        int waitForPlaybackTime = 0;
+        mpv_render_param skipParams[] = {
+            { MPV_RENDER_PARAM_SKIP_RENDERING, &skip },
+            { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &waitForPlaybackTime },
+            { MPV_RENDER_PARAM_INVALID, nullptr }
+        };
+        mpv_render_context_render(m_renderContext, skipParams);
+        return RequestState::Pending;
+    }
+    if (!request.finished) {
+        return RequestState::Pending;
+    }
+    if (request.endOfVideo) {
+        return RequestState::EndOfVideo;
+    }
+
+    // When nobody takes a frame for 200 ms, mpv makes it the current one, which render() draws
+    // as well. A seek only finishes after that. After a step, it can still be on its way.
+    constexpr auto maxDelay = std::chrono::milliseconds(300);
+    if (request.seek || std::chrono::steady_clock::now() - request.finishedAt > maxDelay) {
+        return RequestState::Ready;
+    }
+    return RequestState::Pending;
 }
 
 } // namespace CSlice
