@@ -303,7 +303,7 @@ if(CSLICE_INSTALL_DEPENDENCIES)
         install(CODE [[
             message("Copying Qt/KDE plugins folder")
         ]])
-        install(DIRECTORY "${_qt_dir}/plugins" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin" FILES_MATCHING PATTERN "*.dll")
+        install(DIRECTORY "${_qt_dir}/plugins" DESTINATION bin FILES_MATCHING PATTERN "*.dll")
     endif()
 
     option(CSLICE_INSTALL_QML_FROM_CRAFT "Copy complete qml folder for Qt/KDE" ON)
@@ -312,13 +312,13 @@ if(CSLICE_INSTALL_DEPENDENCIES)
             message("Copying KDE qml folder")
         ]])
         #
-        install(DIRECTORY "${_qt_dir}/qml" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin"
+        install(DIRECTORY "${_qt_dir}/qml" DESTINATION bin
             FILES_MATCHING PATTERN "*.dll")
-        install(DIRECTORY "${_qt_dir}/qml" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin"
+        install(DIRECTORY "${_qt_dir}/qml" DESTINATION bin
             FILES_MATCHING PATTERN "*.qmltypes")
-        install(DIRECTORY "${_qt_dir}/qml" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin"
+        install(DIRECTORY "${_qt_dir}/qml" DESTINATION bin
             FILES_MATCHING PATTERN "qmldir")
-        install(DIRECTORY "${_qt_dir}/qml/org" DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/qml")
+        install(DIRECTORY "${_qt_dir}/qml/org" DESTINATION bin/qml)
     endif()
 
     set_property(TARGET ${TARGET_NAME} PROPERTY VS_DEBUGGER_WORKING_DIRECTORY $<TARGET_FILE_DIR:${TARGET_NAME}>)
@@ -344,6 +344,15 @@ if(CSLICE_INSTALL_DEPENDENCIES)
         endif()
     endif()
 
+    # The Visual C++ runtime of the compiler. The one in the Qt/KDE folder can be older, so it isn't copied.
+    # An update of Visual Studio moves it to another folder, so the next build looks for it again
+    if(NOT EXISTS "${MSVC_REDIST_DIR}")
+        unset(MSVC_REDIST_DIR CACHE)
+    endif()
+    set(CMAKE_INSTALL_OPENMP_LIBRARIES TRUE) # Kirigami.dll and b2-1.dll need vcomp140.dll
+    include(InstallRequiredSystemLibraries)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+
     # Check if we are on Windows 11 (Build number 22000 or higher) or Windows 10 (Build number 10240 or higher)
     # OS_RELEASE is e.g. "10.0.26200"; Windows 11 still reports major version 10
     cmake_host_system_information(RESULT OS_RELEASE QUERY OS_RELEASE)
@@ -366,21 +375,39 @@ if(CSLICE_INSTALL_DEPENDENCIES)
         set(MY_DEPENDENCY_PATHS ${_ffmpeg_bin_dir} ${_qt_bin_dir} ${_scalable_dir})
         # Transfer the values into the install script
         install(CODE "set(MY_DEPENDENCY_PATHS \"${MY_DEPENDENCY_PATHS}\")")
-        install(CODE "set(target \"$<TARGET_FILE:${TARGET_NAME}>\")")
+        install(CODE "set(MY_EXECUTABLES \"$<TARGET_FILE:${TARGET_NAME}>\" \"$<TARGET_FILE:C-Job>\" \"$<TARGET_FILE:C-Opy>\")")
+        install(CODE "set(MY_EXECUTABLE_DIR \"$<TARGET_FILE_DIR:${TARGET_NAME}>\")")
         # Install dependencies
         install(CODE [[
-            message("Looking for direct dependencies for C-Slice.exe (In Qt and MPV build directories)")
+            message("Looking for dependencies of C-Slice, C-Job, C-Opy and the copied Qt/KDE plugins")
+            file(GLOB_RECURSE MY_PLUGINS "${CMAKE_INSTALL_PREFIX}/bin/plugins/*.dll" "${CMAKE_INSTALL_PREFIX}/bin/qml/*.dll")
+            # Otherwise CMake 4.3 and newer warn about every DLL of Windows
+            if(POLICY CMP0207)
+                cmake_policy(SET CMP0207 NEW)
+            endif()
+            # The name of the Windows folder can be in upper case
             file(GET_RUNTIME_DEPENDENCIES
-                EXECUTABLES ${target}
-                PRE_EXCLUDE_REGEXES api-ms msvcp vcruntime kernel32
-                POST_EXCLUDE_REGEXES C:[/\\]Windows[/\\]
+                EXECUTABLES ${MY_EXECUTABLES}
+                MODULES ${MY_PLUGINS}
+                PRE_EXCLUDE_REGEXES api-ms msvcp vcruntime concrt vcomp kernel32
+                POST_EXCLUDE_REGEXES "^[A-Za-z]:[/\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\]"
                 CONFLICTING_DEPENDENCIES_PREFIX CONFLICTING_DEPENDENCIES
                 RESOLVED_DEPENDENCIES_VAR RESOLVED_DEPENDENCIES
                 UNRESOLVED_DEPENDENCIES_VAR UNRESOLVED_DEPENDENCIES
                 DIRECTORIES ${MY_DEPENDENCY_PATHS}
             )
-            foreach(DEPENDENCY ${CONFLICTING_DEPENDENCIES})
-                message(WARNING "Conflicting dependency ${DEPENDENCY}")
+            # DLLs that were found in several folders are not in the resolved list. The one next to the
+            # built C-Slice.exe is the version it was built with
+            foreach(FILENAME ${CONFLICTING_DEPENDENCIES_FILENAMES})
+                if(EXISTS "${MY_EXECUTABLE_DIR}/${FILENAME}")
+                    set(DEPENDENCY "${MY_EXECUTABLE_DIR}/${FILENAME}")
+                else()
+                    list(GET CONFLICTING_DEPENDENCIES_${FILENAME} 0 DEPENDENCY)
+                endif()
+                list(APPEND RESOLVED_DEPENDENCIES "${DEPENDENCY}")
+            endforeach()
+            foreach(DEPENDENCY ${UNRESOLVED_DEPENDENCIES})
+                message(WARNING "Could not find ${DEPENDENCY}")
             endforeach()
             message("Copying detected dependencies")
             foreach(DEPENDENCY ${RESOLVED_DEPENDENCIES})
@@ -408,6 +435,9 @@ if(CSLICE_INSTALL_DEPENDENCIES)
 
         # Install dependencies
         install(CODE "set(_all_dll_copy_paths \"${CSLICE_INSTALL_DLLS_FROM_PATH_LIST}\")")
+        list(TRANSFORM CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS REPLACE "^.*/" "" OUTPUT_VARIABLE _runtime_dlls)
+        list(APPEND _runtime_dlls vcamp140.dll vccorlib140.dll vcruntime140_threads.dll) # Nothing uses these
+        install(CODE "set(_runtime_dlls \"${_runtime_dlls}\")")
         install(CODE [[
                 message("Copying all DLL:s from CSLICE_INSTALL_DLLS_FROM_PATH_LIST to install folder")
                 foreach(DLL_DIR ${_all_dll_copy_paths})
@@ -415,6 +445,12 @@ if(CSLICE_INSTALL_DEPENDENCIES)
                     if(EXISTS "${DLL_DIR}")
                         file(GLOB DLL_FILES "${DLL_DIR}/*.dll")
                         foreach(DLL_FILE ${DLL_FILES})
+                            get_filename_component(DLL_NAME "${DLL_FILE}" NAME)
+                            string(TOLOWER "${DLL_NAME}" DLL_NAME)
+                            list(FIND _runtime_dlls "${DLL_NAME}" RUNTIME_INDEX)
+                            if(NOT RUNTIME_INDEX EQUAL -1)
+                                continue()
+                            endif()
                             message("Copying ${DLL_FILE}")
                             file(INSTALL
                                 DESTINATION "${CMAKE_INSTALL_PREFIX}/bin"
