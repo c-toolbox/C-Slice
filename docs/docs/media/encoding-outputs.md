@@ -80,6 +80,7 @@ Some settings only apply to some codecs. The UI and the encoding config editor s
 - **ProRes:** the `4444` profiles encode 4:4:4 chroma, and the others encode 4:2:2.
 - **APV:** the chroma format and bit depth together give the APV profile, for example `422-10` or `444-12`.
 - **HAP:** `hap_q` gives higher quality at about twice the size of `hap`. Use `hap_alpha` only when the output needs alpha. Other HAP options, such as `chunks`, go in a parameter JSON file.
+- **Picture sizes and frame rates:** MPEG-1 allows at most 4095×4095 pixels and only 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps. With MPEG-2, neither the width nor the height can be a multiple of 4096. MPEG-4 allows at most 8191×8191 pixels. HAP needs a width and height that are multiples of 4. An output that does not fit is skipped, and the log shows the reason.
 
 Choose the profile under **Encoding** (labelled **ProRes profile**, **Chroma** or **HAP format**), or with `profile` in an encoding config. Each codec remembers its own choice.
 

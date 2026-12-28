@@ -1974,6 +1974,14 @@ int CSlice::Node::run(int argc, char **argv)
         return verifySliceInputs() ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
+    for (const auto &[identifier, path] : job.outputs) {
+        const std::string &codec = encodingForOutput(identifier).codec;
+        if (!job.noEncode && CSlice::codecIdFromName(codec) == AV_CODEC_ID_NONE) {
+            reportCriticalError(std::format("Output '{}': codec '{}' is not supported", identifier, codec));
+            return EXIT_FAILURE;
+        }
+    }
+
     startCommandInputThread();
 
     std::vector<std::string> sgctArgs = sgctArguments(job);

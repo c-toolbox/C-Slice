@@ -576,6 +576,15 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
         std::fprintf(stderr, "Could not copy codec parameters: %s\n", av_err2str(ret));
         return false;
     }
+    if (std::strcmp(m_formatContext->oformat->name, "mpeg") == 0) {
+        // .mpg files are written for a decoder that buffers 230 KB unless the stream says otherwise.
+        // Large pictures do not fit, and FFmpeg logs errors for each of them. This is the most it allows.
+        constexpr std::int64_t decoderBufferBits = (8191 - 6) * 1024 * 8;
+        if (const AVPacketSideData *sideData = av_packet_side_data_get(m_stream->codecpar->coded_side_data,
+                m_stream->codecpar->nb_coded_side_data, AV_PKT_DATA_CPB_PROPERTIES)) {
+            reinterpret_cast<AVCPBProperties *>(sideData->data)->buffer_size = decoderBufferBits;
+        }
+    }
 
     if (!(m_formatContext->oformat->flags & AVFMT_NOFILE)) {
         ret = avio_open(&m_formatContext->pb, filenameString.c_str(), AVIO_FLAG_WRITE);
@@ -705,6 +714,7 @@ bool SliceEncoder::encodeNow(AVFrame *frame, const std::function<void()> &releas
         frame = m_outputFrame;
     }
     frame->pts = m_frameCounter++;
+    frame->quality = m_codecContext->global_quality; // the MPEG and JPEG encoders read QScale from each frame
 
     if (m_filterInitialized) {
         if (av_buffersrc_add_frame_flags(m_bufferSourceContext, frame, AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
@@ -1111,6 +1121,9 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
              ) {
         m_codecContext->flags |= AV_CODEC_FLAG_QSCALE;
         m_codecContext->global_quality = FF_QP2LAMBDA * m_constantQuality;
+        if (qualityRangeForEncoder(m_codecContext->codec_id, encoderName).first == 1) {
+            m_codecContext->qmin = 1; // the MPEG and JPEG encoders would use 2 for QScale 1
+        }
     }
 
     if (m_codecContext->codec_id == AV_CODEC_ID_H264 || m_codecContext->codec_id == AV_CODEC_ID_HEVC) {
@@ -1208,13 +1221,11 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
         m_codecContext->pix_fmt = profile.starts_with("4444") ? AV_PIX_FMT_YUV444P10 : AV_PIX_FMT_YUV422P10;
         std::fprintf(stderr, "ProRes profile: %s\n", profile.c_str());
     }
-#ifdef AV_CODEC_ID_HAP
     else if (m_codecContext->codec_id == AV_CODEC_ID_HAP) {
         m_codecContext->pix_fmt = AV_PIX_FMT_RGBA;
         const std::string format = toLower(m_codecProfile);
         setCodecOption(codecOptions, "format", format == "hap_alpha" || format == "hap_q" ? format : "hap");
     }
-#endif
     else if (m_codecContext->codec_id == AV_CODEC_ID_PNG) {
         m_codecContext->pix_fmt = AV_PIX_FMT_RGBA;
     }
@@ -1764,16 +1775,14 @@ AVCodecID codecIdFromName(std::string codecName)
 {
     codecName = normalizedCodecName(std::move(codecName));
     if (codecName == "default" || codecName == "h264") return AV_CODEC_ID_H264;
-    if (codecName == "mpeg-1") return AV_CODEC_ID_MPEG1VIDEO;
-    if (codecName == "mpeg-2") return AV_CODEC_ID_MPEG2VIDEO;
-    if (codecName == "mpeg-4") return AV_CODEC_ID_MPEG4;
+    if (codecName == "mpeg 1") return AV_CODEC_ID_MPEG1VIDEO;
+    if (codecName == "mpeg 2") return AV_CODEC_ID_MPEG2VIDEO;
+    if (codecName == "mpeg 4") return AV_CODEC_ID_MPEG4;
     if (codecName == "h265" || codecName == "hevc" || codecName == "h265 nvenc" || codecName == "hevc nvenc") return AV_CODEC_ID_HEVC;
     if (codecName == "h264 nvenc") return AV_CODEC_ID_H264;
     if (codecName == "vp8") return AV_CODEC_ID_VP8;
     if (codecName == "vp9") return AV_CODEC_ID_VP9;
-#ifdef AV_CODEC_ID_HAP
     if (codecName == "hap") return AV_CODEC_ID_HAP;
-#endif
 #if CSLICE_HAS_APV
     if (codecName == "apv" || codecName == "apv vulkan") return AV_CODEC_ID_APV;
 #endif
@@ -1782,7 +1791,7 @@ AVCodecID codecIdFromName(std::string codecName)
     if (codecName == "png") return AV_CODEC_ID_PNG;
     if (codecName == "jpeg" || codecName == "jpg") return AV_CODEC_ID_MJPEG;
     if (codecName == "tga") return AV_CODEC_ID_TARGA;
-    return AV_CODEC_ID_H264;
+    return AV_CODEC_ID_NONE;
 }
 
 std::vector<int> apvTileWidthOptions(bool vulkanEncoder)

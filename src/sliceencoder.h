@@ -246,6 +246,7 @@ struct ApvTileSize {
 ApvTileSize apvTileSize(int frameWidth, int frameHeight, const std::string &tileWidth, bool vulkanEncoder,
     int referenceWidth = 0, int referenceHeight = 0);
 
+// AV_CODEC_ID_NONE when C-Slice has no codec with this name.
 AVCodecID codecIdFromName(std::string codecName);
 bool isMovieCodec(AVCodecID codec);
 std::filesystem::path numberedOutputPath(const std::filesystem::path &output, int frameIndex);

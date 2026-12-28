@@ -251,8 +251,8 @@ bool supportsEncodingBitDepthCodecName(const QString &codec)
 QStringList outputContainerSuffixesForCodec(const QString &codec)
 {
     const QString normalized = normalizedCodec(codec);
-    if (normalized == QStringLiteral("mpeg 1")) return { QStringLiteral(".mpg") };
-    if (normalized == QStringLiteral("mpeg 2")) return { QStringLiteral(".mp2") };
+    // .mp2 is an audio format.
+    if (normalized == QStringLiteral("mpeg 1") || normalized == QStringLiteral("mpeg 2")) return { QStringLiteral(".mpg") };
     if (normalized == QStringLiteral("mpeg 4") ||
         normalized == QStringLiteral("h264") ||
         normalized == QStringLiteral("h264 nvenc") ||
