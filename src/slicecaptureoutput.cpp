@@ -373,7 +373,10 @@ std::size_t SliceCaptureOutput::readbackBytes() const
 
 bool SliceCaptureOutput::ensureReadbackSlotPbo(ReadbackSlot& slot)
 {
-    const std::size_t bytes = readbackBytes();
+    // FFmpeg converts blocks of 16 pixels, so it can read beyond the end of the last row. Without
+    // room for that it crashes when the picture ends close to the end of a memory page.
+    constexpr std::size_t padding = 128;
+    const std::size_t bytes = readbackBytes() + padding;
     if (slot.pixels && slot.bytes == bytes) {
         return true;
     }
