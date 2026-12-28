@@ -110,12 +110,15 @@ public:
     bool usingNvencHardwareFrames() const;
     bool nvencHardwareFramesRequestedByUser() const;
 
-    // The quality (QScale, 1..31) is only used by JPEG.
+    // Compresses a picture on the calling thread and writes it to a file. Several threads can do
+    // this at the same time. released is called when the pixels are no longer needed, also when
+    // it fails. The quality (QScale, 1..31) is only used by JPEG.
     static bool encodeStill(const std::filesystem::path &filename,
         AVCodecID codec,
         int width,
         int height,
         const unsigned char *bgrPixels,
+        const std::function<void()> &released,
         int quality,
         const std::filesystem::path &parameterFile = {});
 

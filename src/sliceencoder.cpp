@@ -413,7 +413,7 @@ bool SliceEncoder::init(const std::filesystem::path &filename, int width, int he
     std::error_code removeError;
     if (std::filesystem::exists(filename, removeError)) {
         std::filesystem::remove(filename, removeError);
-        if (removeError || std::filesystem::exists(filename)) {
+        if (removeError || std::filesystem::exists(filename, removeError)) {
             std::fprintf(stderr, "Failed to remove existing output file '%s': %s\n", filenameString.c_str(), removeError.message().c_str());
             return false;
         }
@@ -799,6 +799,7 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     int width,
     int height,
     const unsigned char *bgrPixels,
+    const std::function<void()> &released,
     int quality,
     const std::filesystem::path &parameterFile)
 {
@@ -810,11 +811,9 @@ bool SliceEncoder::encodeStill(const std::filesystem::path &filename,
     }
     encoder.setParameterFile(parameterFile);
     encoder.setInputPixelFormat(AV_PIX_FMT_BGR24);
-    if (!encoder.init(filename, width, height, 1)) {
-        return false;
-    }
+    encoder.init(filename, width, height, 1); // encodeNow() fails when this has failed
     const FramePtr frame = wrapPixels(AV_PIX_FMT_BGR24, width, height, bgrPixels);
-    return encoder.encodeNow(frame.get()) && encoder.drain();
+    return encoder.encodeNow(frame.get(), released) && encoder.drain();
 }
 
 bool SliceEncoder::convertFrame(AVFrame *outFrame, AVFrame *inFrame)
@@ -1069,7 +1068,9 @@ bool SliceEncoder::setupCodec(unsigned int maxEncoderThreads, AVDictionary **cod
     }
     else {
         m_codecContext->thread_count = static_cast<int>(numberOfThreads);
-        std::fprintf(stderr, "Encoder using %u thread(s)\n", numberOfThreads);
+        if (isMovieCodec(m_codecContext->codec_id)) {
+            std::fprintf(stderr, "Encoder using %u thread(s)\n", numberOfThreads);
+        }
     }
     m_codecContext->time_base = AVRational{ m_outputFrameRateNum, m_outputFrameRateDen };
     m_codecContext->framerate = AVRational{ m_outputFrameRateDen, m_outputFrameRateNum };

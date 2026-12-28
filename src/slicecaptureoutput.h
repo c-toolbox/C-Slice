@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -55,6 +56,12 @@ public:
         std::vector<std::pair<std::string, std::string>> containerMetadata;
     };
 
+    struct StillImageOptions {
+        AVCodecID codec = AV_CODEC_ID_PNG;
+        int quality = 2; // QScale, only used by JPEG
+        std::filesystem::path parameterFile;
+    };
+
     SliceCaptureOutput();
     SliceCaptureOutput(const SliceCaptureOutput&) = delete;
     SliceCaptureOutput& operator=(const SliceCaptureOutput&) = delete;
@@ -66,16 +73,19 @@ public:
     // captured. It has to outlive this object.
     void configure(std::filesystem::path output, GLenum pixelFormat, int bytesPerPixel, int captureSlotCount, WorkSignal* slotFreed);
     bool initializeMovie(const sgct::Window& window, const EncoderOptions& options);
+    // Writes each frame to an image file of its own. The threads of the global QThreadPool, which
+    // all outputs share, compress one image each.
+    void initializeStillImages(StillImageOptions options);
 
     // Starts copying the window's image to a free slot. The frames have to be started in order,
-    // sequenceIndex counts them from 0.
-    bool startReadback(sgct::Window& window, int sequenceIndex);
+    // sequenceIndex counts them from 0. frameNumber is the number in the name of an image file.
+    bool startReadback(sgct::Window& window, int sequenceIndex, int frameNumber);
     // Hands the frames that have arrived from the GPU to the encoder. Never waits, unless block
     // is true: then it waits for all readbacks. Returns false when that or encoding failed.
     bool pump(bool block = false);
-    // Ends the movie once all readbacks are handed over. Uses no GL, so that all outputs can do
-    // this at the same time, each on a thread of its own.
-    bool finishMovie();
+    // Ends the movie, or waits for the still images, once all readbacks are handed over. Uses no
+    // GL, so that all outputs can do this at the same time, each on a thread of its own.
+    bool finish();
     void cleanup();
 
     bool active() const;
@@ -92,11 +102,6 @@ public:
     int encodedFrameCount() const;
 
     const std::filesystem::path& outputPath() const;
-    GLenum pixelFormat() const;
-    int bytesPerPixel() const;
-    glm::ivec2 resolution() const;
-    void setResolution(glm::ivec2 resolution);
-    std::vector<unsigned char>& pixels();
 
 private:
     // The way of the frames from the window to the encoder.
@@ -122,7 +127,16 @@ private:
         std::size_t bytes = 0;
         GLsync fence = nullptr;
         int sequenceIndex = -1;
+        int frameNumber = 0;
+        glm::ivec2 resolution = glm::ivec2{ 0, 0 };
         std::atomic<State> state = State::Free;
+    };
+
+    struct StillImages {
+        StillImageOptions options;
+        // Set by the threads that compress the images.
+        std::atomic_int written = 0;
+        std::atomic_bool failed = false;
     };
 
     bool openEncoder(const EncoderOptions& options, AVBufferRef* cudaDevice);
@@ -131,12 +145,14 @@ private:
     std::size_t readbackBytes() const;
     bool ensureReadbackSlotPbo(ReadbackSlot& slot);
     void readBackPixels(ReadbackSlot& slot, GLuint sourceTexture);
+    void queueStillImage(const ReadbackSlot& slot, std::function<void()> released);
     SliceCudaTransfer::Progress readbackProgress(const ReadbackSlot& slot) const;
     void destroyReadbackSlot(ReadbackSlot& slot);
 
     std::filesystem::path m_output;
+    // One of them is set, or none when nothing is encoded.
     std::unique_ptr<SliceEncoder> m_encoder;
-    std::vector<unsigned char> m_pixels;
+    std::unique_ptr<StillImages> m_stillImages;
     glm::ivec2 m_resolution = glm::ivec2{ 0, 0 };
     Route m_route = Route::Pixels;
     std::unique_ptr<SliceYuvConverter> m_converter;

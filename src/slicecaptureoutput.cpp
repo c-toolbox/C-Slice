@@ -7,8 +7,12 @@
 
 #include "slicecaptureoutput.h"
 
+#include "utils/pathstrings.h"
+
 #include <sgct/config.h>
 #include <sgct/window.h>
+
+#include <QThreadPool>
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +56,12 @@ bool SliceCaptureOutput::initializeMovie(const sgct::Window& window, const Encod
     }
     chooseRoute();
     return true;
+}
+
+void SliceCaptureOutput::initializeStillImages(StillImageOptions options)
+{
+    m_stillImages = std::make_unique<StillImages>();
+    m_stillImages->options = std::move(options);
 }
 
 bool SliceCaptureOutput::openEncoder(const EncoderOptions& options, AVBufferRef* cudaDevice)
@@ -110,7 +120,7 @@ void SliceCaptureOutput::chooseRoute()
     }
 }
 
-bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
+bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex, int frameNumber)
 {
     const GLuint sourceTexture = window.frameBufferTextureEye(sgct::Eye::MonoOrLeft);
     const glm::ivec2 resolution = window.framebufferResolution();
@@ -157,6 +167,8 @@ bool SliceCaptureOutput::startReadback(sgct::Window& window, int sequenceIndex)
     }
     glFlush();
     slot->sequenceIndex = sequenceIndex;
+    slot->frameNumber = frameNumber;
+    slot->resolution = resolution;
     slot->state = ReadbackSlot::State::Reading;
     return true;
 }
@@ -235,33 +247,62 @@ bool SliceCaptureOutput::pump(bool block)
         }
         ++m_readBackFrames;
 
-        if (!m_encoder) {
+        if (!hasEncoder()) {
             slot.state = ReadbackSlot::State::Free;
             continue;
         }
         slot.state = ReadbackSlot::State::Encoding;
-        const bool queued = m_encoder->queueFrame(std::move(frame), [&slot, slotFreed = m_slotFreed]() {
+        const auto released = [&slot, slotFreed = m_slotFreed]() {
             slot.state = ReadbackSlot::State::Free;
             if (slotFreed) {
                 slotFreed->notify();
             }
-        });
-        if (!queued) {
+        };
+        if (m_stillImages) {
+            queueStillImage(slot, released);
+        }
+        else if (!m_encoder->queueFrame(std::move(frame), released)) {
             return false;
         }
     }
     return ok();
 }
 
-bool SliceCaptureOutput::finishMovie()
+void SliceCaptureOutput::queueStillImage(const ReadbackSlot& slot, std::function<void()> released)
 {
-    return !m_encoder || m_encoder->drain();
+    QThreadPool::globalInstance()->start([images = m_stillImages.get(), path = numberedOutputPath(m_output, slot.frameNumber),
+                                          resolution = slot.resolution, pixels = slot.pixels, released = std::move(released)]() {
+        const StillImageOptions& options = images->options;
+        if (images->failed) {
+            released();
+        }
+        else if (SliceEncoder::encodeStill(path, options.codec, resolution.x, resolution.y, pixels, released, options.quality, options.parameterFile)) {
+            ++images->written;
+        }
+        else {
+            images->failed = true;
+            std::fprintf(stderr, "Failed to write image output '%s'\n", pathToUtf8(path).c_str());
+        }
+    });
+}
+
+bool SliceCaptureOutput::finish()
+{
+    if (m_stillImages) {
+        QThreadPool::globalInstance()->waitForDone();
+    }
+    else if (m_encoder) {
+        m_encoder->drain();
+    }
+    return ok();
 }
 
 void SliceCaptureOutput::cleanup()
 {
-    // The encoder still reads from the slots until it is gone.
+    // The slots are still being read until all encoding has ended.
+    finish();
     m_encoder.reset();
+    m_stillImages.reset();
     m_cudaTransfer.reset();
     m_converter.reset();
     m_route = Route::Pixels;
@@ -269,7 +310,6 @@ void SliceCaptureOutput::cleanup()
         destroyReadbackSlot(*slot);
     }
     m_readbackSlots.clear();
-    m_pixels.clear();
     m_readBackFrames = 0;
     m_active = false;
 }
@@ -286,12 +326,12 @@ void SliceCaptureOutput::setActive(bool active)
 
 bool SliceCaptureOutput::hasEncoder() const
 {
-    return m_encoder != nullptr;
+    return m_encoder || m_stillImages;
 }
 
 bool SliceCaptureOutput::ok() const
 {
-    return !m_encoder || m_encoder->isOk();
+    return m_stillImages ? !m_stillImages->failed : !m_encoder || m_encoder->isOk();
 }
 
 bool SliceCaptureOutput::usingCudaInterop() const
@@ -321,37 +361,15 @@ int SliceCaptureOutput::readBackFrameCount() const
 
 int SliceCaptureOutput::encodedFrameCount() const
 {
+    if (m_stillImages) {
+        return m_stillImages->written;
+    }
     return m_encoder ? m_encoder->processedFrameCount() : m_readBackFrames;
 }
 
 const std::filesystem::path& SliceCaptureOutput::outputPath() const
 {
     return m_output;
-}
-
-GLenum SliceCaptureOutput::pixelFormat() const
-{
-    return m_pixelFormat;
-}
-
-int SliceCaptureOutput::bytesPerPixel() const
-{
-    return m_bytesPerPixel;
-}
-
-glm::ivec2 SliceCaptureOutput::resolution() const
-{
-    return m_resolution;
-}
-
-void SliceCaptureOutput::setResolution(glm::ivec2 resolution)
-{
-    m_resolution = resolution;
-}
-
-std::vector<unsigned char>& SliceCaptureOutput::pixels()
-{
-    return m_pixels;
 }
 
 SliceCaptureOutput::ReadbackSlot* SliceCaptureOutput::freeReadbackSlot() const

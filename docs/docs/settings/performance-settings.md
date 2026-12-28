@@ -11,6 +11,8 @@ The **Advanced** section controls how much parallel work C-Slice schedules for l
 
 **Encoder threads** is the maximum encoder thread count per output window. High values can help software codecs, but many selected windows can multiply the total CPU load quickly. Software H.265 outputs share the CPU threads by picture size, so for them this is only an upper limit.
 
+PNG, JPEG and TGA outputs compress one image per thread, so several frames are written at the same time. **Encoder threads** is the number of images per window. All windows together compress at most as many images as the CPU has threads. Each image needs memory for that, up to about 150 MB at 4096×4320 pixels, so lower the setting if the machine runs out of memory.
+
 ## Capture GPU slots
 
 **Capture GPU Slots** controls GPU readback buffering per window. Increase it when capture stalls, but remember that more slots consume more GPU memory.

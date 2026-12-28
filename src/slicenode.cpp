@@ -25,6 +25,8 @@
 #include <GLFW/glfw3.h>
 
 #include <QString>
+#include <QThread>
+#include <QThreadPool>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -175,8 +177,6 @@ struct WindowEncoding {
     bool movie = true;
 };
 std::vector<WindowEncoding> windowEncodings;
-// True when at least one requested output encodes a movie (as opposed to still images).
-bool movieOutput = true;
 // Wakes the render thread when an image is loaded or an encoder has freed a readback slot.
 CSlice::WorkSignal workSignal;
 // Whether the loader notifies workSignal, so that the render thread can sleep between frames.
@@ -350,8 +350,8 @@ void stop()
 
 } // namespace diagnostics
 
-bool movieReadbackQueueFull();
-int encodedMovieFrameCount();
+bool readbackQueueFull();
+int encodedFrameCount();
 CSlice::SliceSourceOptions sourceOptions(const std::string &path,
                                                  std::string identifier,
                                                  bool validateSequenceFrames = true);
@@ -1232,7 +1232,7 @@ void preSync()
     }
 }
 
-bool pumpMovieOutputs(bool block = false);
+bool pumpOutputs(bool block = false);
 bool prepareNextFrame();
 
 void postSyncPreDraw()
@@ -1242,7 +1242,7 @@ void postSyncPreDraw()
         sliceLoader->setPaused(loaderPauseApplied);
         if (!loaderPauseApplied) {
             // The loader may reuse all textures afterwards.
-            pumpMovieOutputs(true);
+            pumpOutputs(true);
             currentFrameIndex = frameIndexForRenderedFrame(job, capturedFrames);
             sliceLoader->resetLoadingFromFrame(currentFrameIndex);
         }
@@ -1283,7 +1283,7 @@ void postSyncPreDraw()
 bool prepareNextFrame()
 {
     shouldCapture = false;
-    if (movieOutput && !pumpMovieOutputs()) {
+    if (!pumpOutputs()) {
         return true; // postDraw() handles the error
     }
 
@@ -1313,6 +1313,9 @@ bool prepareNextFrame()
             std::cout << "Paused\n" << std::flush;
         }
         else if (job.imageErrorBehavior != ImageErrorBehavior::Continue) {
+            // The frames before this one are good. cleanup() would drop some of their still images.
+            pumpOutputs(true);
+            QThreadPool::globalInstance()->waitForDone();
             receivedTerminate = true;
             sgct::Engine::instance().terminate();
         }
@@ -1324,7 +1327,7 @@ bool prepareNextFrame()
         return false;
     }
 
-    if (movieOutput && !job.noReadback && movieReadbackQueueFull()) {
+    if (!job.noReadback && readbackQueueFull()) {
         diagnostics::setPhase(diagnostics::Phase::WaitingForReadbackSlot);
         reportProgress(false);
         return false;
@@ -1368,32 +1371,6 @@ void draw(const sgct::RenderData &data)
     glDisable(GL_BLEND);
 }
 
-bool captureTexture(sgct::Window &window, CSlice::SliceCaptureOutput &output)
-{
-    const GLuint texture = window.frameBufferTextureEye(sgct::Eye::MonoOrLeft);
-    if (texture == 0) {
-        return false;
-    }
-
-    const glm::ivec2 resolution = window.framebufferResolution();
-    if (resolution.x <= 0 || resolution.y <= 0) {
-        return false;
-    }
-
-    output.setResolution(resolution);
-    const size_t bytes = static_cast<size_t>(resolution.x) * static_cast<size_t>(resolution.y) * static_cast<size_t>(output.bytesPerPixel());
-    if (output.pixels().size() != bytes) {
-        output.pixels().resize(bytes);
-    }
-
-    window.makeOpenGLContextCurrent();
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glGetTexImage(GL_TEXTURE_2D, 0, output.pixelFormat(), GL_UNSIGNED_BYTE, output.pixels().data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-    return true;
-}
-
 bool verifySource(const CSlice::SliceSourceOptions &options)
 {
     CSlice::SliceImageLoader::VerificationResult result = CSlice::SliceImageLoader::verifySource(options,
@@ -1434,13 +1411,12 @@ bool verifySliceInputs()
 
 // Hands the frames that have arrived from the GPU to the encoders. With block it waits for all
 // that were started. Returns false when an encoder failed.
-bool pumpMovieOutputs(bool block)
+bool pumpOutputs(bool block)
 {
     bool ok = true;
     int readBackFrames = capturedFrames;
-    for (std::size_t i = 0; i < windowOutputs.size(); ++i) {
-        CSlice::SliceCaptureOutput &output = windowOutputs[i];
-        if (!output.active() || !windowEncodings[i].movie) {
+    for (CSlice::SliceCaptureOutput &output : windowOutputs) {
+        if (!output.active()) {
             continue;
         }
         ok = output.pump(block) && ok;
@@ -1452,13 +1428,13 @@ bool pumpMovieOutputs(bool block)
         releasedFrames = readBackFrames;
         sliceLoader->releaseFrame(frameIndexForRenderedFrame(job, releasedFrames - 1));
     }
-    if (ok && movieOutput && !job.noEncode && !job.noReadback) {
-        renderedFrames = std::min(encodedMovieFrameCount(), totalFrames);
+    if (ok && !job.noEncode && !job.noReadback) {
+        renderedFrames = std::min(encodedFrameCount(), totalFrames);
     }
     return ok;
 }
 
-bool movieReadbackQueueFull()
+bool readbackQueueFull()
 {
     for (const CSlice::SliceCaptureOutput &output : windowOutputs) {
         if (output.active() && output.readbackQueueFull()) {
@@ -1468,7 +1444,7 @@ bool movieReadbackQueueFull()
     return false;
 }
 
-int encodedMovieFrameCount()
+int encodedFrameCount()
 {
     int result = totalFrames;
     bool hasActiveOutput = false;
@@ -1492,7 +1468,7 @@ void postDraw()
         sliceLoader->uploadPendingTextures(currentFrameIndex, false);
     }
 
-    bool fatalEncodingError = movieOutput && !pumpMovieOutputs();
+    bool fatalEncodingError = !pumpOutputs();
     if (fatalEncodingError) {
         reportProgress(true);
         receivedTerminate = true;
@@ -1511,7 +1487,7 @@ void postDraw()
     }
 
     if (job.noReadback) {
-        if (movieOutput && !job.noEncode && anyActiveNvencOutput()) {
+        if (!job.noEncode && anyActiveNvencOutput()) {
             std::cerr << "Encoding without OpenGL readback requires that all outputs use NVENC and get their frames straight from the GPU's memory. Disable Run without readback, or enable Run without encoding.\n";
             fatalEncodingError = true;
         }
@@ -1546,37 +1522,10 @@ void postDraw()
         }
         ++activeOutputCount;
 
-        const WindowEncoding &windowEncoding = windowEncodings[i];
-        if (windowEncoding.movie) {
-            if (!output.startReadback(*windows[i], capturedFrames)) {
-                std::cerr << std::format("Failed to queue movie readback for window {} source frame {}\n", i, currentFrameIndex);
-                fatalEncodingError = true;
-                continue;
-            }
-        }
-        else {
-            if (!captureTexture(*windows[i], output)) {
-                std::cerr << std::format("Failed to capture output window {} for source frame {}\n", i, currentFrameIndex);
-                fatalEncodingError = true;
-                continue;
-            }
-
-            const std::filesystem::path frameOutput = CSlice::numberedOutputPath(output.outputPath(), currentFrameIndex);
-            if (frameOutput.has_parent_path()) {
-                std::filesystem::create_directories(frameOutput.parent_path());
-            }
-            if (!CSlice::SliceEncoder::encodeStill(frameOutput,
-                    windowEncoding.codec,
-                    output.resolution().x,
-                    output.resolution().y,
-                    output.pixels().data(),
-                    windowEncoding.settings.constantQuality,
-                    windowEncoding.settings.parameterFile))
-            {
-                std::cerr << std::format("Failed to write image output '{}'\n", CSlice::pathToUtf8(frameOutput));
-                fatalEncodingError = true;
-                continue;
-            }
+        if (!output.startReadback(*windows[i], capturedFrames, currentFrameIndex)) {
+            std::cerr << std::format("Failed to start the readback of window {} for source frame {}\n", i, currentFrameIndex);
+            fatalEncodingError = true;
+            continue;
         }
         ++capturedOutputCount;
     }
@@ -1587,13 +1536,7 @@ void postDraw()
 
     if (!fatalEncodingError) {
         capturedFrames = std::min(capturedFrames + 1, totalFrames);
-        if (!movieOutput) {
-            if (sliceLoader) {
-                sliceLoader->releaseFrame(currentFrameIndex);
-            }
-            renderedFrames = capturedFrames;
-        }
-        else if (job.noEncode) {
+        if (job.noEncode) {
             renderedFrames = std::min(renderedFrames + 1, totalFrames);
         }
     }
@@ -1612,17 +1555,19 @@ void postDraw()
 void cleanup()
 {
     diagnostics::setPhase(diagnostics::Phase::Finishing);
-    if (movieOutput && !pumpMovieOutputs(true)) {
+    if (!pumpOutputs(true)) {
         receivedTerminate = true;
     }
+    // Still images can only be waiting here after an abort or an error.
+    QThreadPool::globalInstance()->clear();
     {
         // Encoders hold frames back until the end of the movie. Let them all finish at once.
-        std::vector<std::future<bool>> movies;
+        std::vector<std::future<bool>> finished;
         for (CSlice::SliceCaptureOutput &output : windowOutputs) {
-            movies.push_back(std::async(std::launch::async, [&output]() { return output.finishMovie(); }));
+            finished.push_back(std::async(std::launch::async, [&output]() { return output.finish(); }));
         }
-        for (std::future<bool> &movie : movies) {
-            if (!movie.get()) {
+        for (std::future<bool> &ok : finished) {
+            if (!ok.get()) {
                 receivedTerminate = true;
             }
         }
@@ -1799,6 +1744,7 @@ void initializeEncoders()
     windowEncodings.clear();
     windowEncodings.resize(windows.size(), resolveWindowEncoding(job.encoding));
     CSlice::BufferRef cudaDevice; // all NVENC outputs share it
+    int stillImageThreads = 0;
 
     for (const std::pair<std::string, std::string> &outputSpec : job.outputs) {
         const std::string &identifier = outputSpec.first;
@@ -1833,10 +1779,12 @@ void initializeEncoders()
             std::filesystem::create_directories(output.outputPath().parent_path());
         }
 
-        if (!windowEncoding.movie) {
+        if (job.noEncode) {
             continue;
         }
-        if (job.noEncode) {
+        if (!windowEncoding.movie) {
+            output.initializeStillImages({ windowEncoding.codec, encoding.constantQuality, encoding.parameterFile });
+            stillImageThreads += job.maxEncoderThreads;
             continue;
         }
 
@@ -1909,6 +1857,12 @@ void initializeEncoders()
         }
     }
 
+    if (stillImageThreads > 0) {
+        stillImageThreads = std::min(stillImageThreads, QThread::idealThreadCount());
+        QThreadPool::globalInstance()->setMaxThreadCount(stillImageThreads);
+        std::cout << std::format("Compressing up to {} still images at the same time\n", stillImageThreads) << std::flush;
+    }
+
     // Frames that NVENC takes straight from the GPU's memory are encoded without a readback anyway.
     if (job.noReadback && !job.noEncode && std::ranges::all_of(windowOutputs, [](const CSlice::SliceCaptureOutput &output) {
             return !output.active() || output.usingCudaInterop();
@@ -1951,12 +1905,6 @@ int CSlice::Node::run(int argc, char **argv)
     externalConnected = false;
     pauseRequested = false;
     loaderPauseApplied = false;
-    movieOutput = CSlice::isMovieCodec(CSlice::codecIdFromName(job.encoding.codec));
-    if (!job.outputs.empty()) {
-        movieOutput = std::any_of(job.outputs.begin(), job.outputs.end(), [](const auto &outputSpec) {
-            return CSlice::isMovieCodec(CSlice::codecIdFromName(encodingForOutput(outputSpec.first).codec));
-        });
-    }
 
     std::cout << "C-Slice node mode\n";
     std::cout << "FFmpeg " << CSlice::FFmpegProbe::versionString().toStdString() << "\n";
