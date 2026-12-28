@@ -212,6 +212,40 @@ std::uint32_t readBigEndian32(const unsigned char* bytes)
         (static_cast<std::uint32_t>(bytes[2]) << 8) | static_cast<std::uint32_t>(bytes[3]);
 }
 
+// Compares the checksums of the chunks that a PNG image is made of. A chunk that is cut off is left to
+// the decoder. Other kinds of files have no checksums.
+bool pngChecksumsMatch(const std::vector<unsigned char>& file)
+{
+    static constexpr unsigned char signature[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+    if (file.size() < sizeof(signature) || std::memcmp(file.data(), signature, sizeof(signature)) != 0) {
+        return true;
+    }
+    for (std::size_t at = sizeof(signature); at + 12u <= file.size();) {
+        const std::size_t chunkBytes = readBigEndian32(file.data() + at);
+        const unsigned char* type = file.data() + at + 4u;
+        if (chunkBytes > file.size() - at - 12u) {
+            return true;
+        }
+        // The names of the chunks that only hold additional information start with a small letter.
+        if ((type[0] & 0x20) == 0) {
+            wuffs_crc32__ieee_hasher hasher;
+            if (wuffs_crc32__ieee_hasher__initialize(&hasher, sizeof(hasher), WUFFS_VERSION, 0).repr) {
+                return true;
+            }
+            const std::uint32_t checksum = wuffs_crc32__ieee_hasher__update_u32(&hasher,
+                wuffs_base__make_slice_u8(const_cast<unsigned char*>(type), chunkBytes + 4u));
+            if (checksum != readBigEndian32(type + 4u + chunkBytes)) {
+                return false;
+            }
+        }
+        if (std::memcmp(type, "IEND", 4) == 0) {
+            return true;
+        }
+        at += 12u + chunkBytes;
+    }
+    return true;
+}
+
 // Copies without reading the destination into the CPU cache first, which saves memory
 // bandwidth when the data is not used by the CPU again.
 void copyPastCache(unsigned char* destination, const unsigned char* source, std::size_t bytes)
@@ -591,6 +625,13 @@ bool decodeFile(const std::filesystem::path& path, Image& image, DecodeContext& 
         std::function<double()> elapsed;
         ~DecodeTimer() { timing.decodeMs = elapsed(); }
     } decodeTimer{ context.lastTiming, [&]() { return msSince(decodeStart); } };
+
+    if (context.checkChecksums && !pngChecksumsMatch(bytes)) {
+        if (errorMessage) {
+            *errorMessage = "PNG file is damaged, its checksum does not match '" + CSlice::pathToUtf8(path) + "'";
+        }
+        return false;
+    }
 
     // Where an image of the given size goes: the caller's memory, or image.pixels.
     const auto targetFor = [&image](std::size_t imageBytes) {

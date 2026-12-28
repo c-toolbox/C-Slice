@@ -90,7 +90,9 @@ public:
     // parallel, so the threshold sits above that to flag only real outliers / hangs.
     static constexpr double SlowOperationMs = 10000.0;
 
+    // Decodes all images of a source on threadCount threads.
     static VerificationResult verifySource(const SourceOptions &sourceOptions,
+        int threadCount,
         VerificationProgressCallback progressCallback = nullptr,
         void *progressUserData = nullptr,
         int sizeWarningPercent = 0);

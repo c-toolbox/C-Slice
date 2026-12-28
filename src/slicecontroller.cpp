@@ -1462,7 +1462,7 @@ void SliceController::createNodeProcess()
         stderrDecoder->resetState();
         appendLog(QStringLiteral("Started C-Slice node process."));
         updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"),
-            m_verifyingSlice ? QStringLiteral("Verifying image headers.") : QStringLiteral("Processing media frames on the virtual dome."));
+            m_verifyingSlice ? QStringLiteral("Verifying images.") : QStringLiteral("Processing media frames on the virtual dome."));
         Q_EMIT runningChanged();
     });
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
@@ -3585,7 +3585,7 @@ void SliceController::verifySliceInputs()
     m_verifyingSlice = true;
     resetSliceProgress();
     startSliceRemainingTime();
-    updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"), QStringLiteral("Verifying image headers."));
+    updateSliceProgress(0, 0, std::max(1, expectedSliceFrameCount()), m_startIndex, QStringLiteral("00:00:00"), QStringLiteral("Verifying images."));
     appendLog(QStringLiteral("Verifying: %1 %2")
         .arg(quoteArgument(QCoreApplication::applicationFilePath()), arguments.join(QLatin1Char(' '))));
     openNodeLogFile(QStringLiteral("verify"), arguments);
@@ -4530,7 +4530,7 @@ void SliceController::handleProcessOutputLine(const QString &line)
                     verificationTotalFrames,
                     m_sliceCurrentFrame,
                     elapsedSecondsToTime(parts.at(6)),
-                    QStringLiteral("Verifying %1 input: %2/%3 image headers (%4x%5).")
+                    QStringLiteral("Verifying %1 input: %2/%3 images (%4x%5).")
                         .arg(source)
                         .arg(verifiedFrames)
                         .arg(totalFrames)
@@ -4558,7 +4558,7 @@ void SliceController::handleProcessOutputLine(const QString &line)
                     verificationTotalFrames,
                     m_sliceCurrentFrame,
                     m_sliceElapsedTime,
-                    QStringLiteral("Verifying %1 input: %2/%3 image headers (%4x%5).")
+                    QStringLiteral("Verifying %1 input: %2/%3 images (%4x%5).")
                         .arg(source)
                         .arg(verifiedFrames)
                         .arg(totalFrames)
@@ -4583,7 +4583,7 @@ void SliceController::handleProcessOutputLine(const QString &line)
                     totalFrames,
                     m_sliceCurrentFrame,
                     m_sliceElapsedTime,
-                    QStringLiteral("Verified %1/%2 image headers (%3x%4).")
+                    QStringLiteral("Verified %1/%2 images (%3x%4).")
                         .arg(verifiedFrames)
                         .arg(totalFrames)
                         .arg(width)

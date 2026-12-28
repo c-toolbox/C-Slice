@@ -60,6 +60,10 @@ public:
     };
     Timing lastTiming;
 
+    // Whether decodeFile() also fails when a checksum shows that a PNG file is damaged. A changed
+    // byte does not always stop the decoder, but it changes the image.
+    bool checkChecksums = false;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

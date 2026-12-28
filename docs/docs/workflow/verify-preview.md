@@ -9,7 +9,7 @@ C-Slice provides tools to inspect source media and catch problems before a long 
 
 ## Verify (image sequence input)
 
-**Verify** checks all selected left and right input images in the current frame range. It verifies that files can be decoded and that image dimensions match the expected sequence. This applies to image sequence input only; video input uses **Read metadata** instead.
+**Verify** checks all selected left and right input images in the current frame range. It decodes every image completely to verify that the files are intact and that image dimensions match the expected sequence. For PNG files it also compares the stored checksums, which reveal files that were damaged while copying. **Verify** decodes as many images at the same time as **Loading threads** allows. This applies to image sequence input only; video input uses **Read metadata** instead.
 
 Use it when:
 

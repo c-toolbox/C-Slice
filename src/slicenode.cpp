@@ -1395,6 +1395,7 @@ bool captureTexture(sgct::Window &window, CSlice::SliceCaptureOutput &output)
 bool verifySource(const CSlice::SliceSourceOptions &options)
 {
     CSlice::SliceImageLoader::VerificationResult result = CSlice::SliceImageLoader::verifySource(options,
+        job.imageBufferingThreadCount,
         reportVerificationProgress,
         const_cast<std::string *>(&options.identifier),
         job.imageSizeWarningPercent);

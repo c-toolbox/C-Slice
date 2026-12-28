@@ -725,6 +725,7 @@ std::optional<std::size_t> SliceImageLoader::sequenceIndexForFrame(const SourceS
 }
 
 SliceImageLoader::VerificationResult SliceImageLoader::verifySource(const SourceOptions &sourceOptions,
+    int threadCount,
     VerificationProgressCallback progressCallback,
     void *progressUserData,
     int sizeWarningPercent)
@@ -742,22 +743,69 @@ SliceImageLoader::VerificationResult SliceImageLoader::verifySource(const Source
     result.totalFrames = static_cast<int>(frames.size());
     const int warningPercent = std::clamp(sizeWarningPercent, 0, 100);
     std::vector<VerificationFileSize> fileSizes(frames.size());
-    Wuffs::DecodeContext context;
+
+    // The images are decoded on several threads. The results are used below in the order of the frames.
+    struct CheckedImage {
+        int width = 0;
+        int height = 0;
+        std::string error;
+        bool done = false;
+    };
+    std::vector<CheckedImage> images(frames.size());
+    std::mutex imagesMutex;
+    std::condition_variable imageDone;
+    std::atomic<std::size_t> nextImage = 0;
+    const auto checkImages = [&]() {
+        Wuffs::DecodeContext context;
+        context.checkChecksums = true;
+        Wuffs::Image decoded;
+        for (std::size_t index = nextImage++; index < images.size(); index = nextImage++) {
+            const std::filesystem::path &path = frames[index].path;
+            std::error_code fileSizeError;
+            const std::uintmax_t fileSize = std::filesystem::file_size(path, fileSizeError);
+            if (!fileSizeError) {
+                fileSizes[index] = { fileSize, true };
+            }
+
+            CheckedImage image;
+            try {
+                if (Wuffs::decodeFile(path, decoded, context, &image.error)) {
+                    image.width = decoded.width;
+                    image.height = decoded.height;
+                }
+                else if (image.error.empty()) {
+                    image.error = "Could not decode image";
+                }
+            }
+            catch (const std::exception &exception) {
+                image.error = std::format("Could not decode image: {}", exception.what());
+            }
+            image.done = true;
+            {
+                std::lock_guard lock(imagesMutex);
+                images[index] = std::move(image);
+            }
+            imageDone.notify_one();
+        }
+    };
+    std::vector<std::jthread> workers;
+    for (std::size_t i = std::min(images.size(), static_cast<std::size_t>(std::max(1, threadCount))); i > 0; --i) {
+        workers.emplace_back(checkImages);
+    }
+
     bool haveReferenceDimensions = false;
     for (std::size_t frameIndex = 0; frameIndex < frames.size(); ++frameIndex) {
         const FrameSlot &frame = frames[frameIndex];
-        std::error_code fileSizeError;
-        const std::uintmax_t fileSize = std::filesystem::file_size(frame.path, fileSizeError);
-        if (!fileSizeError) {
-            fileSizes[frameIndex] = { fileSize, true };
+        CheckedImage &image = images[frameIndex];
+        {
+            std::unique_lock lock(imagesMutex);
+            imageDone.wait(lock, [&image]() { return image.done; });
         }
 
-        Wuffs::ImageInfo info;
-        error.clear();
-        if (!Wuffs::readImageInfo(frame.path, info, context, &error)) {
+        if (!image.error.empty()) {
             VerificationError verificationError;
             verificationError.path = frame.path;
-            verificationError.message = error.empty() ? "Could not read image header" : std::move(error);
+            verificationError.message = std::move(image.error);
             if (result.errors.empty()) {
                 result.error = verificationError;
             }
@@ -770,14 +818,14 @@ SliceImageLoader::VerificationResult SliceImageLoader::verifySource(const Source
         }
 
         if (!haveReferenceDimensions) {
-            result.width = info.width;
-            result.height = info.height;
+            result.width = image.width;
+            result.height = image.height;
             haveReferenceDimensions = true;
         }
-        else if (info.width != result.width || info.height != result.height) {
+        else if (image.width != result.width || image.height != result.height) {
             VerificationError verificationError;
             verificationError.path = frame.path;
-            verificationError.message = std::format("Image dimensions {}x{} do not match expected {}x{}", info.width, info.height, result.width, result.height);
+            verificationError.message = std::format("Image dimensions {}x{} do not match expected {}x{}", image.width, image.height, result.width, result.height);
             if (result.errors.empty()) {
                 result.error = verificationError;
             }
