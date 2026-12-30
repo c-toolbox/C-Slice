@@ -21,12 +21,6 @@ Kirigami.ApplicationWindow {
     readonly property var controller: copyController
     // Step 3 shows every output rule for manifests, and only the default rule for files and folders.
     readonly property bool manifestMode: controller.sourceMode === "manifest"
-    // plannedCopies rebuilds the plan on every read, so bindings share this copy.
-    readonly property var plannedCopies: controller.plannedCopies
-    readonly property int readyCopyCount: window.plannedCopies.filter(function(copy) { return copy.skipped.length === 0 }).length
-    // What the last check found on the nodes and, for files and folders, on this computer.
-    readonly property var targets: controller.targets
-    readonly property var presentTargets: window.targets.filter(function(target) { return target.state === "present" })
 
     x: 96
     y: 128
@@ -137,6 +131,43 @@ Kirigami.ApplicationWindow {
     function openDropped(drop) {
         controller.openPaths(Array.from(drop.urls, function(url) { return url.toString() }))
         drop.acceptProposedAction()
+    }
+
+    // The rows of a model. A short list shows all of them. A long one scrolls on its own and only
+    // creates the rows in view, because creating hundreds of rows blocks the window.
+    component RowList: RowLayout {
+        property alias model: rows.model
+        property alias delegate: rows.delegate
+        property alias rowSpacing: rows.spacing
+
+        visible: rows.count > 0
+        spacing: 0
+        Layout.fillWidth: true
+
+        ListView {
+            id: rows
+            Layout.fillWidth: true
+            // Not Layout.preferredHeight: until the layout sets the height, this is the height of the
+            // list, and a list as high as all of its rows creates all of them.
+            implicitHeight: count <= 30 ? contentHeight : Math.min(contentHeight, Math.max(Kirigami.Units.gridUnit * 12, Window.height / 2))
+            clip: true
+            // The wheel and the scroll bar scroll; dragging a row with the mouse does not.
+            interactive: false
+            currentIndex: -1
+            spacing: Kirigami.Units.smallSpacing
+            ScrollBar.vertical: rowsScrollBar
+
+            // The wheel scrolls the page when the list cannot scroll any further. In a ScrollView it
+            // would do nothing then.
+            Kirigami.WheelHandler {
+                target: rows
+                blockTargetWheel: false
+            }
+        }
+        ScrollBar {
+            id: rowsScrollBar
+            Layout.fillHeight: true
+        }
     }
 
     component SectionPane: Pane {
@@ -754,7 +785,7 @@ Kirigami.ApplicationWindow {
                                 text: qsTr("Clear all")
                                 icon.name: "edit-clear-list"
                                 icon.color: Kirigami.Theme.textColor
-                                enabled: controller.manifests.length > 0
+                                enabled: controller.manifestRows.count > 0
                                 onClicked: controller.clearSources()
                                 ToolTip.text: qsTr("Remove all sources that are not copying")
                                 ToolTip.visible: hovered
@@ -842,7 +873,7 @@ Kirigami.ApplicationWindow {
                                 Label {
                                     text: sourceDropArea.containsDrag
                                         ? qsTr("Drop to add")
-                                        : (controller.manifests.length === 0
+                                        : (controller.manifestRows.count === 0
                                            ? qsTr("Drop files, folders or C-Slice copy manifests (*.c-opy.json) here, or use the buttons above. C-Slice writes a manifest next to its outputs when a slice finishes.")
                                            : qsTr("Drop more files, folders or manifests here"))
                                     wrapMode: Text.Wrap
@@ -853,10 +884,10 @@ Kirigami.ApplicationWindow {
                             }
                         }
 
-                        Repeater {
-                            model: controller.manifests
+                        RowList {
+                            model: controller.manifestRows
                             delegate: RowLayout {
-                                Layout.fillWidth: true
+                                width: ListView.view?.width ?? 0
                                 spacing: Kirigami.Units.smallSpacing
 
                                 Kirigami.Icon {
@@ -890,7 +921,7 @@ Kirigami.ApplicationWindow {
                                     icon.name: "list-remove"
                                     icon.color: Kirigami.Theme.textColor
                                     enabled: !modelData.busy
-                                    onClicked: controller.removeManifest(index)
+                                    onClicked: controller.removeManifest(modelData.id)
                                     ToolTip.text: qsTr("Remove")
                                     ToolTip.visible: hovered
                                 }
@@ -1092,7 +1123,7 @@ Kirigami.ApplicationWindow {
                 SectionPane {
                     title: controller.reverse && !window.manifestMode ? qsTr("3. Where on the node") : qsTr("3. Destinations")
                     iconName: "folder-network"
-                    trailingText: window.plannedCopies.length > 0 ? qsTr("%1 copy(ies) planned").arg(window.readyCopyCount) : ""
+                    trailingText: controller.plannedCopyRows.count > 0 ? qsTr("%1 copy(ies) planned").arg(controller.readyCopyCount) : ""
 
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -1260,19 +1291,19 @@ Kirigami.ApplicationWindow {
 
                         Kirigami.Separator {
                             Layout.fillWidth: true
-                            visible: window.plannedCopies.length > 0
+                            visible: controller.plannedCopyRows.count > 0
                         }
 
                         Label {
-                            visible: window.plannedCopies.length > 0
+                            visible: controller.plannedCopyRows.count > 0
                             text: qsTr("Planned copies")
                             font.bold: true
                         }
 
-                        Repeater {
-                            model: window.plannedCopies
+                        RowList {
+                            model: controller.plannedCopyRows
                             delegate: RowLayout {
-                                Layout.fillWidth: true
+                                width: ListView.view?.width ?? 0
                                 spacing: Kirigami.Units.smallSpacing
                                 opacity: modelData.skipped.length > 0 ? 0.6 : 1
 
@@ -1324,13 +1355,13 @@ Kirigami.ApplicationWindow {
                     title: qsTr("4. Check the nodes")
                     iconName: "network-connect"
                     trailingText: {
-                        if (window.targets.length === 0)
+                        if (controller.targetRows.count === 0)
                             return ""
                         if (controller.targetsBusy)
                             return qsTr("Checking…")
                         const nodes = controller.checkedNodes
                         const reachable = nodes.filter(function(node) { return node.state === "reachable" }).length
-                        return qsTr("%1 of %2 node(s) reachable · %3 found").arg(reachable).arg(nodes.length).arg(window.presentTargets.length)
+                        return qsTr("%1 of %2 node(s) reachable · %3 found").arg(reachable).arg(nodes.length).arg(controller.presentTargetCount)
                     }
 
                     ColumnLayout {
@@ -1355,7 +1386,7 @@ Kirigami.ApplicationWindow {
                                 text: qsTr("Check nodes")
                                 icon.name: "view-refresh"
                                 icon.color: Kirigami.Theme.textColor
-                                enabled: window.readyCopyCount > 0 && !controller.targetsBusy
+                                enabled: controller.readyCopyCount > 0 && !controller.targetsBusy
                                 onClicked: controller.checkTargets()
                                 ToolTip.text: qsTr("Connect to every node of the planned copies and list what is already there")
                                 ToolTip.visible: hovered
@@ -1364,8 +1395,8 @@ Kirigami.ApplicationWindow {
                                 text: qsTr("Delete all…")
                                 icon.name: "edit-delete"
                                 icon.color: Kirigami.Theme.textColor
-                                enabled: window.presentTargets.length > 0 && !controller.targetsBusy && !controller.running
-                                onClicked: window.confirmDelete(window.presentTargets, true)
+                                enabled: controller.presentTargetCount > 0 && !controller.targetsBusy && !controller.running
+                                onClicked: window.confirmDelete(controller.targets().filter(function(target) { return target.state === "present" }), true)
                                 ToolTip.text: controller.running ? qsTr("Not while copying") : qsTr("Delete everything that was found")
                                 ToolTip.visible: hovered
                             }
@@ -1409,10 +1440,10 @@ Kirigami.ApplicationWindow {
                             }
                         }
 
-                        Repeater {
-                            model: window.targets
+                        RowList {
+                            model: controller.targetRows
                             delegate: RowLayout {
-                                Layout.fillWidth: true
+                                width: ListView.view?.width ?? 0
                                 spacing: Kirigami.Units.smallSpacing
                                 opacity: modelData.state === "missing" ? 0.6 : 1
 
@@ -1464,10 +1495,10 @@ Kirigami.ApplicationWindow {
                     trailingText: controller.running
                         ? qsTr("Copying… %1 · %2").arg(controller.formatDuration(controller.elapsedSeconds))
                               .arg(window.copyTimeText(controller.copyRate, controller.remainingSeconds, controller.remainingSeconds >= 0))
-                        : controller.tasks.length > 0 && controller.elapsedSeconds > 0
-                              ? qsTr("%1 task(s) · last copy: %2").arg(controller.tasks.length)
+                        : controller.taskRows.count > 0 && controller.elapsedSeconds > 0
+                              ? qsTr("%1 task(s) · last copy: %2").arg(controller.taskRows.count)
                                     .arg(window.copyAverageText(controller.copiedBytes, controller.elapsedSeconds, controller.copyRate))
-                              : qsTr("%1 task(s)").arg(controller.tasks.length)
+                              : qsTr("%1 task(s)").arg(controller.taskRows.count)
 
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -1478,12 +1509,12 @@ Kirigami.ApplicationWindow {
                             spacing: Kirigami.Units.smallSpacing
 
                             Button {
-                                text: window.readyCopyCount > 0 ? qsTr("Start %1 copy(ies)").arg(window.readyCopyCount) : qsTr("Start copy")
+                                text: controller.readyCopyCount > 0 ? qsTr("Start %1 copy(ies)").arg(controller.readyCopyCount) : qsTr("Start copy")
                                 icon.name: "media-playback-start"
                                 icon.color: Kirigami.Theme.textColor
-                                highlighted: window.readyCopyCount > 0
+                                highlighted: controller.readyCopyCount > 0
                                 // Never while something on the destinations is being deleted.
-                                enabled: window.readyCopyCount > 0 && !window.targets.some(function(target) { return target.state === "deleting" })
+                                enabled: controller.readyCopyCount > 0 && !controller.deletingTargets
                                 onClicked: controller.startCopy()
                             }
                             Button {
@@ -1510,11 +1541,12 @@ Kirigami.ApplicationWindow {
                             Item { Layout.fillWidth: true }
                         }
 
-                        Repeater {
-                            model: controller.tasks
+                        RowList {
+                            Layout.topMargin: Kirigami.Units.smallSpacing
+                            rowSpacing: Kirigami.Units.smallSpacing * 2
+                            model: controller.taskRows
                             delegate: ColumnLayout {
-                                Layout.fillWidth: true
-                                Layout.topMargin: Kirigami.Units.smallSpacing
+                                width: ListView.view?.width ?? 0
                                 spacing: Kirigami.Units.smallSpacing / 2
 
                                 RowLayout {

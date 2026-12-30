@@ -31,6 +31,8 @@ The window walks you through five steps, top to bottom:
 4. **Check the nodes**: **Check nodes** connects to every node of the planned copies and shows, per node, whether it can be reached, and per destination what is already there (files, folders and size). For an opened file or folder it also lists the source on this computer. See [Checking and deleting on the nodes](#checking-and-deleting-on-the-nodes).
 5. **Copy**: **Start** queues the planned copies. **Stop**, **Retry failed** and **Clear finished** manage the running and finished copies.
 
+A list with more than 30 rows has its own scroll bar. The mouse wheel scrolls such a list first, and the page when the list is at its end.
+
 Details of the destinations:
 
 - An output can have several destinations, such as UNC paths (`\\node1\media\shows`) or local paths. Outputs without their own destinations use the cluster's **manifest destination** (`manifestDestinations` in a cluster file), or, when it has none, the **default rule**. The manifest destination applies only to manifest outputs; opened files and folders keep using the default rule or the drive shares. Outputs with no destination at all are skipped.

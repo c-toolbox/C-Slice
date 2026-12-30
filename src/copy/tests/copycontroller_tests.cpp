@@ -9,12 +9,14 @@
 #include "robocopyrunner.h"
 
 #include <KSharedConfig>
+#include <QAbstractItemModelTester>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -23,6 +25,7 @@
 #include <QTest>
 #include <QUuid>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -172,7 +175,7 @@ private Q_SLOTS:
 
         // Unchanged files must not be copied on a second run.
         while (!controller.manifests().isEmpty()) {
-            controller.removeManifest(0);
+            controller.removeManifest(controller.manifests().first().toMap().value("id").toInt());
         }
         controller.clearLog();
         QVERIFY(controller.loadManifest(sourceManifest));
@@ -187,7 +190,7 @@ private Q_SLOTS:
         QVERIFY(QFile::remove(path("source/dir0/file1.dat")));
         writeFile(path("copy-a/extra.dat"), "extra");
         writeFile(path("copy-b/extra.dat"), "extra");
-        controller.removeManifest(0);
+        controller.removeManifest(controller.manifests().first().toMap().value("id").toInt());
         controller.clearLog();
         QVERIFY(controller.loadManifest(sourceManifest));
         controller.startCopy();
@@ -352,6 +355,198 @@ private Q_SLOTS:
         controller.clearSources();
         QVERIFY(controller.manifests().isEmpty());
         QVERIFY(controller.tasks().isEmpty());
+    }
+
+    void listModelReportsOnlyWhatChanged()
+    {
+        const auto row = [](int id, const QString &text) {
+            return QVariant(QVariantMap { { "id", id }, { "text", text } });
+        };
+        QVariantList rows { row(1, "a"), row(2, "b"), row(3, "c"), row(4, "d") };
+        COpyListModel model(QStringLiteral("id"), [&rows]() { return rows; });
+        QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        QSignalSpy inserted(&model, &COpyListModel::rowsInserted);
+        QSignalSpy removed(&model, &COpyListModel::rowsRemoved);
+        QSignalSpy changed(&model, &COpyListModel::dataChanged);
+        // What a view shows: it only learns about the rows from the signals.
+        QVariantList view;
+        const auto shown = [&model](int row) { return model.data(model.index(row), model.roleNames().key("modelData")); };
+        connect(&model, &COpyListModel::rowsInserted, &model, [&](const QModelIndex &, int first, int last) {
+            for (int i = first; i <= last; ++i) {
+                view.insert(i, shown(i));
+            }
+        });
+        connect(&model, &COpyListModel::rowsRemoved, &model, [&](const QModelIndex &, int first, int last) {
+            view.remove(first, last - first + 1);
+        });
+        connect(&model, &COpyListModel::dataChanged, &model, [&](const QModelIndex &first, const QModelIndex &last) {
+            for (int i = first.row(); i <= last.row(); ++i) {
+                view[i] = shown(i);
+            }
+        });
+
+        model.update();
+        QCOMPARE(inserted.count(), 1);
+        QCOMPARE(view, rows);
+        model.update();
+        QCOMPARE(inserted.count(), 1);
+        QCOMPARE(removed.count() + changed.count(), 0);
+
+        rows[1] = row(2, "B");
+        model.update();
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(changed.first().first().toModelIndex().row(), 1);
+        QCOMPARE(inserted.count() + removed.count(), 1);
+
+        // One row gone, one added in between and one at the end: the others are left alone.
+        rows = { row(1, "a"), row(5, "e"), row(2, "B"), row(4, "d"), row(6, "f") };
+        model.update();
+        QCOMPARE(removed.count(), 1);
+        QCOMPARE(removed.first().mid(1), QVariantList({ 2, 2 }));
+        QCOMPARE(inserted.count(), 3);
+        QCOMPARE(inserted.at(1).mid(1), QVariantList({ 1, 1 }));
+        QCOMPARE(inserted.at(2).mid(1), QVariantList({ 4, 4 }));
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(view, rows);
+
+        // Any other change, also of the order or with two rows of the same id.
+        QRandomGenerator random(46);
+        for (int round = 0; round < 500; ++round) {
+            rows.clear();
+            for (int id = 0; id < 12; ++id) {
+                if (random.bounded(2) == 0) {
+                    rows << row(random.bounded(8) == 0 ? 3 : id, QString::number(random.bounded(3)));
+                }
+            }
+            if (round % 3 == 0) {
+                std::shuffle(rows.begin(), rows.end(), random);
+            }
+            model.update();
+            QCOMPARE(view, rows);
+            QCOMPARE(model.count(), rows.size());
+        }
+    }
+
+    void listModelPacesUpdatesThatKeepComing()
+    {
+        int fetched = 0;
+        COpyListModel model(QStringLiteral("id"), [&fetched]() {
+            ++fetched;
+            QTest::qSleep(30);
+            return QVariantList();
+        });
+        for (int i = 0; i < 10; ++i) {
+            model.schedulePacedUpdate();
+        }
+        QCOMPARE(fetched, 0);
+        QTRY_COMPARE(fetched, 1);
+        // The next one waits ten times as long as the last one took, less the time since then.
+        QElapsedTimer clock;
+        clock.start();
+        model.schedulePacedUpdate();
+        QTRY_COMPARE(fetched, 2);
+        QVERIFY2(clock.elapsed() >= 150, qPrintable(QString::number(clock.elapsed())));
+        // What the user does is shown without a pause, together with what is waiting.
+        model.schedulePacedUpdate();
+        model.scheduleUpdate();
+        QCoreApplication::processEvents();
+        QCOMPARE(fetched, 3);
+        QTest::qWait(400);
+        QCOMPARE(fetched, 3);
+    }
+
+    void openingManyFilesUpdatesTheListsOnce()
+    {
+        QStringList files;
+        for (int i = 0; i < 12; ++i) {
+            files << path(QStringLiteral("files/%1.txt").arg(i));
+            writeFile(files.last(), "file");
+        }
+        writeFile(path("nodes/one.json"), R"({"name":"one","ip":"127.0.0.1"})");
+        writeFile(path("nodes/two.json"), R"({"name":"two","ip":"127.0.0.2"})");
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"one","other":"two"}})");
+        COpyController controller;
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.applyPreset("test-cluster");
+        controller.setSamePath(false);
+        controller.addDestination("*", path("copy/{node}"));
+        QTest::qWait(1);
+
+        QSignalSpy sourcesChanged(&controller, &COpyController::manifestsChanged);
+        QSignalSpy planChanged(&controller, &COpyController::plannedCopiesChanged);
+        QVERIFY(controller.openPaths(files));
+        QCOMPARE(sourcesChanged.count() + planChanged.count(), 0);
+        QTRY_COMPARE(planChanged.count(), 1);
+        QCOMPARE(sourcesChanged.count(), 1);
+        QCOMPARE(controller.manifestRows()->rows(), controller.manifests());
+        QCOMPARE(controller.plannedCopyRows()->rows(), controller.plannedCopies());
+        QCOMPARE(controller.manifestRows()->count(), 12);
+        QCOMPARE(controller.readyCopyCount(), 24);
+
+        // Sources are removed by id: the row of one that is gone removes no other.
+        const int second = controller.manifests().at(1).toMap().value("id").toInt();
+        controller.removeManifest(second);
+        controller.removeManifest(second);
+        QCOMPARE(controller.manifests().size(), 11);
+        QTRY_COMPARE(controller.manifestRows()->rows(), controller.manifests());
+        for (const QVariant &source : controller.manifests()) {
+            QVERIFY(source.toMap().value("id").toInt() != second);
+        }
+
+        // However many copies end between two updates, the lists end up complete.
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QTRY_COMPARE(controller.taskRows()->rows(), controller.tasks());
+        QTRY_COMPARE(controller.manifestRows()->rows(), controller.manifests());
+        QTRY_COMPARE(controller.plannedCopyRows()->rows(), controller.plannedCopies());
+        QCOMPARE(controller.taskRows()->count(), 22);
+        QCOMPARE(controller.readyCopyCount(), 22);
+
+        controller.checkTargets();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        QTRY_COMPARE(controller.targetRows()->rows(), controller.targets());
+        QCOMPARE(controller.presentTargetCount(), 33);
+        QVariantList ids;
+        for (const QVariant &target : controller.targets()) {
+            ids << target.toMap().value("id");
+        }
+        // One alone, which no other update follows, then all others.
+        controller.deleteTargets({ ids.takeLast() });
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        QTRY_COMPARE(controller.targetRows()->rows(), controller.targets());
+        QCOMPARE(controller.presentTargetCount(), 32);
+        controller.deleteTargets(ids);
+        QVERIFY(controller.deletingTargets());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.targetsBusy(), 30000);
+        QVERIFY(!controller.deletingTargets());
+        QCOMPARE(controller.presentTargetCount(), 0);
+        QTRY_COMPARE(controller.targetRows()->rows(), controller.targets());
+        QTRY_COMPARE(controller.manifestRows()->count(), 0);
+        QTRY_COMPARE(controller.plannedCopyRows()->count(), 0);
+    }
+
+    void openingSeveralFilesStartsOneCopyRun()
+    {
+        const QStringList files { path("files/a.txt"), path("files/b.txt"), path("files/c.txt") };
+        for (const QString &file : files) {
+            writeFile(file, "file");
+        }
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"remote"}})");
+        COpyController controller;
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.applyPreset("test-cluster");
+        controller.setSamePath(false);
+        controller.addDestination("*", path("copy"));
+        controller.setAutoStart(true);
+        QVERIFY(controller.openPaths(files));
+        QCOMPARE(controller.tasks().size(), 0);
+        QTRY_COMPARE(controller.tasks().size(), 3);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(inventory(path("copy")).size(), 3);
+        QCOMPARE(controller.logText().count("Queued "), 1);
+        QVERIFY(!controller.logText().contains("Nothing to copy"));
     }
 
     void overlappingPaths_data()

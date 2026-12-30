@@ -17,6 +17,8 @@ add_executable(copycontroller_tests
     ../src/copycontroller.cpp
     ../src/copycontroller.h
     ../src/copycredentials.cpp
+    ../src/copylistmodel.cpp
+    ../src/copylistmodel.h
     ../src/copytargets.cpp
     ../src/robocopyrunner.cpp
     ../src/robocopyrunner.h

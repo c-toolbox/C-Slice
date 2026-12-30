@@ -24,6 +24,7 @@
 #include <QUrl>
 #include <QVariantList>
 
+#include "copylistmodel.h"
 #include "copytargets.h"
 #include "robocopyrunner.h"
 
@@ -51,8 +52,16 @@
 // deleteTargets() deletes what was found, on the nodes and on this computer at the same time.
 class COpyController : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList manifests READ manifests NOTIFY manifestsChanged)
+    // The entries of manifests(), plannedCopies(), targets() and tasks(), for the lists in the
+    // window. manifestsChanged(), plannedCopiesChanged(), targetsChanged() and tasksChanged() are
+    // sent with the updates of these rows, once for many changes that follow each other.
+    Q_PROPERTY(COpyListModel *manifestRows READ manifestRows CONSTANT)
+    Q_PROPERTY(COpyListModel *plannedCopyRows READ plannedCopyRows CONSTANT)
+    Q_PROPERTY(COpyListModel *targetRows READ targetRows CONSTANT)
+    Q_PROPERTY(COpyListModel *taskRows READ taskRows CONSTANT)
     Q_PROPERTY(int readyManifestCount READ readyManifestCount NOTIFY manifestsChanged)
+    // The plannedCopyRows that Start copy would make.
+    Q_PROPERTY(int readyCopyCount READ readyCopyCount NOTIFY plannedCopiesChanged)
     Q_PROPERTY(QVariantList destinations READ destinations NOTIFY destinationsChanged)
     Q_PROPERTY(QStringList presetNames READ presetNames NOTIFY presetsChanged)
     Q_PROPERTY(QVariantList presets READ presets NOTIFY presetsChanged)
@@ -87,7 +96,6 @@ class COpyController : public QObject {
     // "file", "folder" or "manifest": what the user chose to copy (step 1), or the kind of the
     // source added last. Empty until something is chosen.
     Q_PROPERTY(QString sourceMode READ sourceMode WRITE setSourceMode NOTIFY sourceModeChanged)
-    Q_PROPERTY(QVariantList plannedCopies READ plannedCopies NOTIFY plannedCopiesChanged)
     // Files and folders go to the same path on every node, through the cluster's drive shares
     // (e.g. D: -> \{ip}\d$), or else to the default rule's destinations.
     Q_PROPERTY(bool samePath READ samePath WRITE setSamePath NOTIFY samePathChanged)
@@ -101,7 +109,6 @@ class COpyController : public QObject {
     Q_PROPERTY(QVariantList driveShares READ driveShares NOTIFY destinationsChanged)
     // Drives of the ready files and folders that the current cluster has no share for.
     Q_PROPERTY(QStringList unsharedDrives READ unsharedDrives NOTIFY plannedCopiesChanged)
-    Q_PROPERTY(QVariantList tasks READ tasks NOTIFY tasksChanged)
     Q_PROPERTY(int failedTaskCount READ failedTaskCount NOTIFY tasksChanged)
     Q_PROPERTY(int finishedTaskCount READ finishedTaskCount NOTIFY tasksChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
@@ -115,14 +122,14 @@ class COpyController : public QObject {
     Q_PROPERTY(qint64 copiedBytes READ copiedBytes NOTIFY copyStatsChanged)
     // The last lines of the log; the notification follows a moment after the lines.
     Q_PROPERTY(QString logText READ logText NOTIFY logTextChanged)
-    // What checkTargets() found: one entry per opened file or folder on this computer
-    // ("source" set) and per planned destination, see targets().
-    Q_PROPERTY(QVariantList targets READ targets NOTIFY targetsChanged)
+    // Destinations and sources that the last check found.
+    Q_PROPERTY(int presentTargetCount READ presentTargetCount NOTIFY targetsChanged)
     // Per node of the checked destinations: { node, address, state: "checking", "reachable"
     // or "unreachable", message }.
     Q_PROPERTY(QVariantList checkedNodes READ checkedNodes NOTIFY targetsChanged)
     // A check or a delete is still running.
     Q_PROPERTY(bool targetsBusy READ targetsBusy NOTIFY targetsChanged)
+    Q_PROPERTY(bool deletingTargets READ deletingTargets NOTIFY targetsChanged)
     // Some planned destinations or sources were not checked (the plan changed since).
     Q_PROPERTY(bool targetsStale READ targetsStale NOTIFY targetsChanged)
     Q_PROPERTY(QString settingsFilePath READ settingsFilePath CONSTANT)
@@ -145,6 +152,11 @@ class COpyController : public QObject {
 public:
     explicit COpyController(QObject *parent = nullptr);
     ~COpyController() override;
+
+    COpyListModel *manifestRows();
+    COpyListModel *plannedCopyRows();
+    COpyListModel *targetRows();
+    COpyListModel *taskRows();
 
     QVariantList manifests() const;
     int readyManifestCount() const;
@@ -209,6 +221,7 @@ public:
     // destination, with "skipped" set to the reason when it would not be copied. "key" names
     // the entry for setPlannedCopyEnabled(); "disabled" is set when the user turned it off.
     QVariantList plannedCopies() const;
+    int readyCopyCount() const;
 
     bool samePath() const;
     void setSamePath(bool samePath);
@@ -238,12 +251,16 @@ public:
     QString logText() const;
     QString settingsFilePath() const;
 
+    // What checkTargets() found: one entry per opened file or folder on this computer
+    // ("source" set) and per planned destination.
     // Each: { id, source, jobName, identifier, node, path, wholeFolder, accountName, state,
     // fileCount, folderCount, totalBytes, message }. state is "checking", "deleting",
     // "unreachable", "missing" or "present".
-    QVariantList targets() const;
+    Q_INVOKABLE QVariantList targets() const;
+    int presentTargetCount() const;
     QVariantList checkedNodes() const;
     bool targetsBusy() const;
+    bool deletingTargets() const;
     bool targetsStale() const;
 
     // Folders the file dialogs open in; the last chosen folder is remembered in the settings.
@@ -279,7 +296,8 @@ public:
     // and a path on a node's drive share (\\<ip>\d$\Show) stands for the same path here (D:\Show)
     // and makes that node the reverse node.
     Q_INVOKABLE bool addSource(const QString &pathOrUrl);
-    Q_INVOKABLE void removeManifest(int index);
+    // id: of an entry in manifests().
+    Q_INVOKABLE void removeManifest(int id);
     // Turns a planned copy (by its "key" in plannedCopies) off or on again; a disabled copy is
     // skipped by Start copy. Kept until the source is removed, not saved.
     Q_INVOKABLE void setPlannedCopyEnabled(const QString &key, bool enabled);
@@ -398,6 +416,8 @@ private:
         int id = 0;
         SourceKind kind = SourceKind::Manifest;
         QString path;
+        // comparisonPath() of path, to recognize a source that is opened again.
+        QString comparisonPath;
         QString jobName;
         QString generator;
         QString created;
@@ -427,6 +447,8 @@ private:
 
     struct PlannedCopy {
         int manifestId = 0;
+        // Identifies the copy for setPlannedCopyEnabled().
+        QString key;
         QString jobName;
         QString identifier;
         QString node;
@@ -563,7 +585,6 @@ private:
     QString defaultRuleAccount() const;
     static QStringList presetClusterNodes(const NodeMap &nodes);
     QList<PlannedCopy> planCopies() const;
-    static QString plannedCopyKey(const PlannedCopy &copy);
     // Where an opened file or folder (output) is on the node: below the share of its drive
     // (samePath), else at target, a default rule destination. For a file, the folder it is in.
     // Empty, with *error set, when a token cannot be resolved.
@@ -586,8 +607,18 @@ private:
     int presetIndex(const QString &name) const;
     const Node *findNode(const QString &name) const;
     QString effectiveNodeName(const QString &identifier) const;
-    QString manifestStatus(const Manifest &manifest) const;
-    bool manifestBusy(int manifestId) const;
+    // What the tasks of a source are doing.
+    struct SourceTasks {
+        // Pending or running.
+        bool active = false;
+        // Failed or stopped.
+        bool failed = false;
+        // Robocopy is running.
+        bool busy = false;
+    };
+    // By source id; sources without tasks have no entry.
+    QHash<int, SourceTasks> sourceTasks() const;
+    static QString manifestStatus(const Manifest &manifest, const QHash<int, SourceTasks> &tasks);
     // Returns an empty string and sets *error when a node token cannot be resolved. nodeName
     // overrides the output's node for {ip} and {node}; usedNodes receives every node resolved.
     QString expandDestination(const QString &destination, const QString &folderName, const QString &jobName,
@@ -602,8 +633,14 @@ private:
     static double taskRate(const CopyTask &task);
     // Bytes per second over the samples, or else the average since start; -1 while unknown.
     static double sampledRate(const RateSamples &samples, qint64 bytes, qint64 elapsedMs);
-    // What a pending task will likely copy, from started tasks; -1 while nothing is known.
-    qint64 estimatedTaskBytes(const CopyTask &pending) const;
+    // What pending tasks will likely copy, from the started ones.
+    struct CopyEstimates {
+        // Source folder and file pattern: a copy of the same source to another node is the best guess.
+        QHash<QPair<QString, QString>, qint64> bySource;
+        // -1 while nothing is known.
+        qint64 average = -1;
+    };
+    CopyEstimates copyEstimates() const;
     void sampleCopyStats();
     void addCopiedBytes(CopyTask &task, qint64 before);
 
@@ -611,6 +648,7 @@ private:
     void pumpQueue();
     void startTask(CopyTask &task);
     static COpyTargets::SourceQuery sourceQuery(const CopyTask &task);
+    static bool isListedBy(const CopyTask &task, const COpyTargets::SourceQuery &query);
     // Lists the source of a task in the background, unless that is done or running already.
     void listSource(CopyTask &task);
     void finishListing(int listingId, const QSharedPointer<const COpyTargets::SourceFiles> &files);
@@ -624,12 +662,10 @@ private:
     // Marks sources without pending or running tasks as ready again.
     void releaseFinishedManifests();
     void updateRunning();
-    void scheduleTasksChanged();
     void appendLog(const QString &text);
 
     static COpyTargets::Target copyTarget(const PlannedCopy &copy);
     static COpyTargets::Target sourceTarget(const Manifest &manifest);
-    static QString targetKey(const QString &node, const COpyTargets::Target &target);
     static QString targetPath(const COpyTargets::Target &target);
     // "this computer", the node, or "the destination" for one without a node.
     static QString targetLocation(const CheckedTarget &target);
@@ -692,7 +728,13 @@ private:
     int m_droppedLogLines = 0;
     // Showing the log lays all of it out again, so many lines (robocopy errors) share one update.
     QTimer m_logChangedTimer;
-    QTimer m_tasksChangedTimer;
+    COpyListModel m_manifestRows { QStringLiteral("id"), [this]() { return manifests(); } };
+    COpyListModel m_plannedCopyRows { QStringLiteral("key"), [this]() { return plannedCopies(); } };
+    COpyListModel m_targetRows { QStringLiteral("id"), [this]() { return targets(); } };
+    COpyListModel m_taskRows { QStringLiteral("id"), [this]() { return tasks(); } };
+    // For sources that are opened at the same time: both run once, after the last one.
+    QTimer m_destinationsChangedTimer;
+    QTimer m_autoStartTimer;
     // Samples the throughput once per second while copying.
     QTimer m_statsTimer;
     QElapsedTimer m_runClock;

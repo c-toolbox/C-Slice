@@ -16,6 +16,8 @@ set(COPY_SOURCE_FILES
     copycontroller.h
     copycredentials.cpp
     copycredentials.h
+    copylistmodel.cpp
+    copylistmodel.h
     copytargets.cpp
     copytargets.h
     robocopyrunner.cpp

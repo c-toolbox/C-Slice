@@ -210,14 +210,39 @@ QString comparisonPath(const QString &path)
     return result;
 }
 
+// Remembers comparison paths: resolving one asks the disk, and many copies share their folders.
+class ComparisonPaths {
+public:
+    QString of(const QString &path)
+    {
+        auto it = m_paths.constFind(path);
+        if (it == m_paths.cend()) {
+            it = m_paths.insert(path, comparisonPath(path));
+        }
+        return it.value();
+    }
+
+private:
+    QHash<QString, QString> m_paths;
+};
+
 bool isSameOrChildPath(const QString &path, const QString &parent)
 {
     return path == parent || path.startsWith(parent.endsWith(QLatin1Char('/')) ? parent : parent + QLatin1Char('/'));
 }
 
+// source and destination are comparison paths.
 QStringList copyKey(const QString &source, const QString &destination, const QString &pattern, bool mirror)
 {
-    return { comparisonPath(source), comparisonPath(destination), pattern.toCaseFolded(), mirror ? QStringLiteral("mirror") : QStringLiteral("file") };
+    return { source, destination, pattern.toCaseFolded(), mirror ? QStringLiteral("mirror") : QStringLiteral("file") };
+}
+
+// What a check looks at; a target that is checked for several copies is listed once.
+QString targetKey(const QString &node, const COpyTargets::Target &target, ComparisonPaths &paths)
+{
+    return QStringList { node.toCaseFolded(), paths.of(target.folder), target.pattern.toCaseFolded(),
+        target.recursive ? QStringLiteral("recursive") : QString() }
+        .join(QLatin1Char('\n'));
 }
 
 // Order of names shown in lists: alphabetical in the user's language, so that Swedish
@@ -525,22 +550,32 @@ QUrl dialogFolderUrl(const QString &lastFolder, const QUrl &fallback = QUrl())
 COpyController::COpyController(QObject *parent)
     : QObject(parent)
 {
-    // Robocopy reports progress many times per second; coalesce updates for QML.
-    m_tasksChangedTimer.setSingleShot(true);
-    m_tasksChangedTimer.setInterval(100);
-    connect(&m_tasksChangedTimer, &QTimer::timeout, this, &COpyController::tasksChanged);
+    connect(&m_manifestRows, &COpyListModel::updated, this, &COpyController::manifestsChanged);
+    connect(&m_plannedCopyRows, &COpyListModel::updated, this, &COpyController::plannedCopiesChanged);
+    connect(&m_targetRows, &COpyListModel::updated, this, &COpyController::targetsChanged);
+    connect(&m_taskRows, &COpyListModel::updated, this, &COpyController::tasksChanged);
+    m_destinationsChangedTimer.setSingleShot(true);
+    connect(&m_destinationsChangedTimer, &QTimer::timeout, this, &COpyController::destinationsChanged);
+    m_autoStartTimer.setSingleShot(true);
+    connect(&m_autoStartTimer, &QTimer::timeout, this, &COpyController::startCopy);
     m_logChangedTimer.setSingleShot(true);
     m_logChangedTimer.setInterval(kLogUpdateMs);
-    connect(&m_logChangedTimer, &QTimer::timeout, this, &COpyController::logTextChanged);
+    connect(&m_logChangedTimer, &QTimer::timeout, this, [this]() {
+        QElapsedTimer duration;
+        duration.start();
+        Q_EMIT logTextChanged();
+        // The longer the log takes to show, the longer the next update waits.
+        m_logChangedTimer.setInterval(std::max(kLogUpdateMs, static_cast<int>(10 * duration.elapsed())));
+    });
     m_statsTimer.setInterval(1000);
     connect(&m_statsTimer, &QTimer::timeout, this, &COpyController::sampleCopyStats);
-    // The planned copies follow the sources, the mapping, the nodes and the profiles.
-    for (const auto signal : { &COpyController::manifestsChanged, &COpyController::destinationsChanged, &COpyController::nodesChanged,
-             &COpyController::localNodeChanged, &COpyController::robocopyProfilesChanged }) {
-        connect(this, signal, this, &COpyController::plannedCopiesChanged);
+    // The planned copies follow the sources, the mapping, the nodes and the profiles. Those of
+    // changed sources are part of the same update, so that its pause takes them into account.
+    connect(this, &COpyController::manifestsChanged, &m_plannedCopyRows, &COpyListModel::update);
+    for (const auto signal : { &COpyController::destinationsChanged, &COpyController::nodesChanged, &COpyController::localNodeChanged,
+             &COpyController::robocopyProfilesChanged, &COpyController::samePathChanged, &COpyController::reverseChanged }) {
+        connect(this, signal, &m_plannedCopyRows, &COpyListModel::scheduleUpdate);
     }
-    connect(this, &COpyController::samePathChanged, this, &COpyController::plannedCopiesChanged);
-    connect(this, &COpyController::reverseChanged, this, &COpyController::plannedCopiesChanged);
     // reverseNode() falls back to a node of the current cluster.
     connect(this, &COpyController::destinationsChanged, this, &COpyController::reverseNodeChanged);
     connect(this, &COpyController::localNodeChanged, this, &COpyController::reverseNodeChanged);
@@ -589,8 +624,29 @@ COpyController::~COpyController()
     m_targetPool.waitForDone();
 }
 
+COpyListModel *COpyController::manifestRows()
+{
+    return &m_manifestRows;
+}
+
+COpyListModel *COpyController::plannedCopyRows()
+{
+    return &m_plannedCopyRows;
+}
+
+COpyListModel *COpyController::targetRows()
+{
+    return &m_targetRows;
+}
+
+COpyListModel *COpyController::taskRows()
+{
+    return &m_taskRows;
+}
+
 QVariantList COpyController::manifests() const
 {
+    const QHash<int, SourceTasks> tasks = sourceTasks();
     QVariantList result;
     for (const Manifest &manifest : m_manifests) {
         QStringList identifiers;
@@ -612,8 +668,8 @@ QVariantList COpyController::manifests() const
             { QStringLiteral("created"), manifest.created },
             { QStringLiteral("outputRoot"), QDir::toNativeSeparators(manifest.outputRoot) },
             { QStringLiteral("identifiers"), identifiers.join(QStringLiteral(", ")) },
-            { QStringLiteral("status"), manifestStatus(manifest) },
-            { QStringLiteral("busy"), manifestBusy(manifest.id) },
+            { QStringLiteral("status"), manifestStatus(manifest, tasks) },
+            { QStringLiteral("busy"), tasks.value(manifest.id).busy },
         };
     }
     return result;
@@ -1120,7 +1176,7 @@ void COpyController::setReverseNode(const QString &name)
     if (reverseNode() != before) {
         Q_EMIT reverseNodeChanged();
         if (m_reverse) {
-            Q_EMIT plannedCopiesChanged();
+            m_plannedCopyRows.scheduleUpdate();
         }
     }
 }
@@ -1184,11 +1240,20 @@ QVariantList COpyController::plannedCopies() const
             { QStringLiteral("mirror"), copy.mirror },
             { QStringLiteral("skipped"), copy.skipped },
             { QStringLiteral("local"), copy.local },
-            { QStringLiteral("key"), plannedCopyKey(copy) },
+            { QStringLiteral("key"), copy.key },
             { QStringLiteral("disabled"), copy.disabled },
         };
     }
     return result;
+}
+
+int COpyController::readyCopyCount() const
+{
+    // Of the plan that is shown: working it out again would take as long as showing it.
+    const QVariantList &rows = m_plannedCopyRows.rows();
+    return static_cast<int>(std::count_if(rows.cbegin(), rows.cend(), [](const QVariant &row) {
+        return row.toMap().value(QStringLiteral("skipped")).toString().isEmpty();
+    }));
 }
 
 int COpyController::maxParallel() const
@@ -1400,9 +1465,7 @@ bool COpyController::openPath(const QString &pathOrUrl)
 bool COpyController::openPaths(const QStringList &paths, const QString &mode)
 {
     // A source added now could be one that is being deleted.
-    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
-            return target.action == QStringLiteral("deleting");
-        })) {
+    if (deletingTargets()) {
         appendLog(QStringLiteral("Deleting is still running; open new sources when it has finished."));
         return false;
     }
@@ -1436,17 +1499,16 @@ bool COpyController::openPaths(const QStringList &paths, const QString &mode)
 void COpyController::clearSources()
 {
     // Keep the delete guard until the worker has finished touching the old destinations.
-    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
-            return target.action == QStringLiteral("deleting");
-        })) {
+    if (deletingTargets()) {
         appendLog(QStringLiteral("Deleting is still running; clear the sources when it has finished."));
         return;
     }
 
     // Sources that are still copying stay, together with their tasks.
+    const QHash<int, SourceTasks> tasks = sourceTasks();
     QSet<int> removed;
-    m_manifests.removeIf([this, &removed](const Manifest &manifest) {
-        if (manifestBusy(manifest.id)) {
+    m_manifests.removeIf([&tasks, &removed](const Manifest &manifest) {
+        if (tasks.value(manifest.id).busy) {
             return false;
         }
         removed.insert(manifest.id);
@@ -1466,10 +1528,10 @@ void COpyController::clearSources()
     } else {
         appendLog(QStringLiteral("Cleared the sources; %1 still copying are kept.").arg(m_manifests.size()));
     }
-    Q_EMIT manifestsChanged();
+    m_manifestRows.scheduleUpdate();
     Q_EMIT destinationsChanged();
-    Q_EMIT targetsChanged();
-    scheduleTasksChanged();
+    m_targetRows.scheduleUpdate();
+    m_taskRows.scheduleUpdate();
 }
 
 bool COpyController::addSource(const QString &pathOrUrl)
@@ -1543,9 +1605,9 @@ bool COpyController::addSource(const QString &pathOrUrl)
         appendLog(QStringLiteral("%1 is a drive root; open a folder on it instead.").arg(QDir::toNativeSeparators(path)));
         return false;
     }
+    const QString comparable = comparisonPath(path);
     for (const Manifest &existing : std::as_const(m_manifests)) {
-        if (!existing.queued && existing.kind != SourceKind::Manifest
-            && (QFileInfo(existing.path) == info || comparisonPath(existing.path) == comparisonPath(path))) {
+        if (!existing.queued && existing.kind != SourceKind::Manifest && existing.comparisonPath == comparable) {
             appendLog(QStringLiteral("%1 is already added.").arg(QDir::toNativeSeparators(path)));
             return true;
         }
@@ -1555,6 +1617,7 @@ bool COpyController::addSource(const QString &pathOrUrl)
     source.id = ++m_nextManifestId;
     source.kind = isFolder ? SourceKind::Folder : SourceKind::File;
     source.path = path;
+    source.comparisonPath = comparable;
     source.jobName = info.fileName();
     ManifestOutput output;
     output.identifier = info.fileName();
@@ -1571,10 +1634,10 @@ bool COpyController::addSource(const QString &pathOrUrl)
                 .arg(isFolder ? QStringLiteral("folder") : QStringLiteral("file"), QDir::toNativeSeparators(path)));
     }
     setSourceMode(isFolder ? QStringLiteral("folder") : QStringLiteral("file"));
-    Q_EMIT manifestsChanged();
+    m_manifestRows.scheduleUpdate();
 
     if (m_autoStart) {
-        QMetaObject::invokeMethod(this, &COpyController::startCopy, Qt::QueuedConnection);
+        m_autoStartTimer.start();
     }
     return true;
 }
@@ -1605,8 +1668,9 @@ bool COpyController::loadManifest(const QString &pathOrUrl)
         return false;
     }
 
+    const QString comparable = comparisonPath(path);
     for (const Manifest &existing : std::as_const(m_manifests)) {
-        if (!existing.queued && existing.kind == SourceKind::Manifest && QFileInfo(existing.path) == QFileInfo(path)) {
+        if (!existing.queued && existing.kind == SourceKind::Manifest && existing.comparisonPath == comparable) {
             appendLog(QStringLiteral("Manifest %1 is already loaded.").arg(QDir::toNativeSeparators(path)));
             return true;
         }
@@ -1615,6 +1679,7 @@ bool COpyController::loadManifest(const QString &pathOrUrl)
     Manifest manifest;
     manifest.id = ++m_nextManifestId;
     manifest.path = path;
+    manifest.comparisonPath = comparable;
     manifest.jobName = root.value(QStringLiteral("jobName")).toString(QFileInfo(path).completeBaseName());
     manifest.generator = root.value(QStringLiteral("generator")).toString();
     manifest.created = root.value(QStringLiteral("created")).toString();
@@ -1651,33 +1716,35 @@ bool COpyController::loadManifest(const QString &pathOrUrl)
         .arg(manifest.outputs.size())
         .arg(QDir::toNativeSeparators(path)));
     setSourceMode(QStringLiteral("manifest"));
-    Q_EMIT manifestsChanged();
-    Q_EMIT destinationsChanged();
+    m_manifestRows.scheduleUpdate();
+    m_destinationsChangedTimer.start();
 
     if (m_autoStart) {
-        // Queued so that several manifests given at once are loaded before copying starts.
-        QMetaObject::invokeMethod(this, &COpyController::startCopy, Qt::QueuedConnection);
+        m_autoStartTimer.start();
     }
     return true;
 }
 
-void COpyController::removeManifest(int index)
+void COpyController::removeManifest(int id)
 {
-    if (index < 0 || index >= m_manifests.size()) {
+    const auto manifest = std::find_if(m_manifests.cbegin(), m_manifests.cend(), [id](const Manifest &candidate) {
+        return candidate.id == id;
+    });
+    if (manifest == m_manifests.cend()) {
         return;
     }
-    const int manifestId = m_manifests.at(index).id;
-    if (manifestBusy(manifestId)) {
-        appendLog(QStringLiteral("'%1' is still copying; stop it before removing.").arg(m_manifests.at(index).jobName));
+    if (sourceTasks().value(id).busy) {
+        appendLog(QStringLiteral("'%1' is still copying; stop it before removing.").arg(manifest->jobName));
         return;
     }
-    m_tasks.removeIf([manifestId](const CopyTask &task) { return task.manifestId == manifestId; });
-    const QString keyPrefix = QString::number(manifestId) + QLatin1Char('\n');
+    m_tasks.removeIf([id](const CopyTask &task) { return task.manifestId == id; });
+    const QString keyPrefix = QString::number(id) + QLatin1Char('\n');
     m_disabledCopies.removeIf([&keyPrefix](const QString &key) { return key.startsWith(keyPrefix); });
-    m_manifests.removeAt(index);
-    Q_EMIT manifestsChanged();
-    Q_EMIT destinationsChanged();
-    scheduleTasksChanged();
+    m_manifests.erase(manifest);
+    m_manifestRows.scheduleUpdate();
+    // Several sources can be deleted at the same time.
+    m_destinationsChangedTimer.start();
+    m_taskRows.scheduleUpdate();
 }
 
 void COpyController::setPlannedCopyEnabled(const QString &key, bool enabled)
@@ -1690,7 +1757,7 @@ void COpyController::setPlannedCopyEnabled(const QString &key, bool enabled)
     } else {
         m_disabledCopies.insert(key);
     }
-    Q_EMIT plannedCopiesChanged();
+    m_plannedCopyRows.scheduleUpdate();
 }
 
 void COpyController::addDestination(const QString &identifier, const QString &path)
@@ -2062,6 +2129,7 @@ bool COpyController::importPresets(const QString &pathOrUrl)
 QList<COpyController::PlannedCopy> COpyController::planCopies() const
 {
     QList<PlannedCopy> plan;
+    ComparisonPaths paths;
     const bool skipLocal = skipLocalNode() && !localNode().isEmpty();
     for (const Manifest &manifest : m_manifests) {
         if (manifest.queued) {
@@ -2081,7 +2149,10 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
         // Opened files are copied; folders and manifest outputs (which C-Slice writes into
         // folders of their own) are mirrored. The profile follows single file or folder.
         const bool mirror = manifest.kind != SourceKind::File;
-        const auto finish = [this, mirror](PlannedCopy &copy, bool singleFile) {
+        const auto finish = [this, mirror, &paths](PlannedCopy &copy, bool singleFile) {
+            // Starts with the source id, so removeManifest() can drop the keys of a source.
+            copy.key = QStringList { QString::number(copy.manifestId), copy.identifier, copy.node, paths.of(copy.destination) }
+                           .join(QLatin1Char('\n'));
             copy.profileName = robocopyProfileFor(singleFile).name;
             copy.mirror = mirror;
             if (!copy.skipped.isEmpty()) {
@@ -2091,8 +2162,8 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
                 copy.skipped = QStringLiteral("mirroring into a drive or share root would delete everything else there; add a subfolder such as {folder}");
                 return;
             }
-            const QString source = comparisonPath(copy.source);
-            const QString destination = comparisonPath(copy.destination);
+            const QString source = paths.of(copy.source);
+            const QString destination = paths.of(copy.destination);
             if (copy.mirror && isDriveOrShareRoot(destination)) {
                 copy.skipped = QStringLiteral("mirroring into a drive or share root would delete everything else there; add a subfolder such as {folder}");
             } else if (source == destination) {
@@ -2213,7 +2284,7 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
     QSet<QStringList> active;
     for (const CopyTask &task : m_tasks) {
         if (task.status == TaskStatus::Pending || task.process) {
-            active.insert(copyKey(task.source, task.destination, task.filePattern, task.mirror));
+            active.insert(copyKey(paths.of(task.source), paths.of(task.destination), task.filePattern, task.mirror));
         }
     }
     QSet<QStringList> planned;
@@ -2221,12 +2292,12 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
         if (!copy.skipped.isEmpty()) {
             continue;
         }
-        if (m_disabledCopies.contains(plannedCopyKey(copy))) {
+        if (m_disabledCopies.contains(copy.key)) {
             copy.skipped = QStringLiteral("disabled");
             copy.disabled = true;
             continue;
         }
-        const QStringList key = copyKey(copy.source, copy.destination, copy.filePattern, copy.mirror);
+        const QStringList key = copyKey(paths.of(copy.source), paths.of(copy.destination), copy.filePattern, copy.mirror);
         if (active.contains(key)) {
             copy.skipped = QStringLiteral("the same copy is already queued or running");
         } else if (planned.contains(key)) {
@@ -2236,13 +2307,6 @@ QList<COpyController::PlannedCopy> COpyController::planCopies() const
         }
     }
     return plan;
-}
-
-QString COpyController::plannedCopyKey(const PlannedCopy &copy)
-{
-    // Starts with the source id, so removeManifest() can drop the keys of a source.
-    return QStringList { QString::number(copy.manifestId), copy.identifier, copy.node, comparisonPath(copy.destination) }
-        .join(QLatin1Char('\n'));
 }
 
 QString COpyController::nodePath(const ManifestOutput &output, const QString &jobName, const QString &node, const QString &target,
@@ -2333,9 +2397,7 @@ bool COpyController::isOnClusterNode(const QString &path) const
 
 void COpyController::startCopy()
 {
-    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
-            return target.action == QStringLiteral("deleting");
-        })) {
+    if (deletingTargets()) {
         appendLog(QStringLiteral("Deleting is still running; start the copy when it has finished."));
         return;
     }
@@ -2378,8 +2440,8 @@ void COpyController::startCopy()
     } else if (!std::any_of(m_tasks.cbegin(), m_tasks.cend(), [](const CopyTask &task) { return task.status == TaskStatus::Pending; })) {
         appendLog(QStringLiteral("Nothing to copy. Choose a file, folder or manifest and a cluster first."));
     }
-    Q_EMIT manifestsChanged();
-    scheduleTasksChanged();
+    m_manifestRows.scheduleUpdate();
+    m_taskRows.scheduleUpdate();
     pumpQueue();
 }
 
@@ -2547,9 +2609,7 @@ bool COpyController::loadRecentCopy(int index)
         appendLog(QStringLiteral("Wait for the copy to finish, or stop it, before loading a recent copy."));
         return false;
     }
-    if (std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
-            return target.action == QStringLiteral("deleting");
-        })) {
+    if (deletingTargets()) {
         appendLog(QStringLiteral("Deleting is still running; load the recent copy when it has finished."));
         return false;
     }
@@ -2640,8 +2700,8 @@ void COpyController::stopCopy()
     }
     releaseListings();
     releaseFinishedManifests();
-    Q_EMIT manifestsChanged();
-    scheduleTasksChanged();
+    m_manifestRows.scheduleUpdate();
+    m_taskRows.scheduleUpdate();
     updateRunning();
 }
 
@@ -2666,8 +2726,8 @@ void COpyController::retryFailed()
     if (retried > 0) {
         appendLog(QStringLiteral("Retrying %1 copy task(s).").arg(retried));
     }
-    Q_EMIT manifestsChanged();
-    scheduleTasksChanged();
+    m_manifestRows.scheduleUpdate();
+    m_taskRows.scheduleUpdate();
     pumpQueue();
 }
 
@@ -2677,14 +2737,13 @@ void COpyController::clearFinished()
         return task.status != TaskStatus::Pending && task.status != TaskStatus::Running && !task.process;
     });
     // Manifests that were copied and no longer have tasks are done.
-    m_manifests.removeIf([this](const Manifest &manifest) {
-        return manifest.queued && std::none_of(m_tasks.cbegin(), m_tasks.cend(), [&manifest](const CopyTask &task) {
-            return task.manifestId == manifest.id;
-        });
+    const QHash<int, SourceTasks> tasks = sourceTasks();
+    m_manifests.removeIf([&tasks](const Manifest &manifest) {
+        return manifest.queued && !tasks.contains(manifest.id);
     });
-    Q_EMIT manifestsChanged();
+    m_manifestRows.scheduleUpdate();
     Q_EMIT destinationsChanged();
-    scheduleTasksChanged();
+    m_taskRows.scheduleUpdate();
 }
 
 QVariantList COpyController::targets() const
@@ -2718,6 +2777,14 @@ QVariantList COpyController::targets() const
         };
     }
     return result;
+}
+
+int COpyController::presentTargetCount() const
+{
+    // As shown in the list: a target that is being checked or deleted is not counted.
+    return static_cast<int>(std::count_if(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
+        return target.action.isEmpty() && target.inspection.reachable && target.inspection.exists;
+    }));
 }
 
 QVariantList COpyController::checkedNodes() const
@@ -2765,23 +2832,32 @@ bool COpyController::targetsBusy() const
     });
 }
 
+bool COpyController::deletingTargets() const
+{
+    return std::any_of(m_targets.cbegin(), m_targets.cend(), [](const CheckedTarget &target) {
+        return target.action == QStringLiteral("deleting");
+    });
+}
+
 bool COpyController::targetsStale() const
 {
     if (m_targets.isEmpty()) {
         return false;
     }
+    ComparisonPaths paths;
     QSet<QString> checked;
     for (const CheckedTarget &target : m_targets) {
-        checked.insert(targetKey(target.node, target.target));
+        checked.insert(targetKey(target.node, target.target, paths));
     }
     for (const Manifest &manifest : m_manifests) {
-        if (!manifest.queued && manifest.kind != SourceKind::Manifest && !checked.contains(targetKey(QString(), sourceTarget(manifest)))) {
+        if (!manifest.queued && manifest.kind != SourceKind::Manifest
+            && !checked.contains(targetKey(QString(), sourceTarget(manifest), paths))) {
             return true;
         }
     }
     const QList<PlannedCopy> plan = planCopies();
-    return std::any_of(plan.cbegin(), plan.cend(), [&checked](const PlannedCopy &copy) {
-        return copy.skipped.isEmpty() && !checked.contains(targetKey(copy.node, copyTarget(copy)));
+    return std::any_of(plan.cbegin(), plan.cend(), [&checked, &paths](const PlannedCopy &copy) {
+        return copy.skipped.isEmpty() && !checked.contains(targetKey(copy.node, copyTarget(copy), paths));
     });
 }
 
@@ -2792,9 +2868,10 @@ void COpyController::checkTargets()
         return;
     }
     m_targets.clear();
+    ComparisonPaths paths;
     QSet<QString> keys;
-    const auto add = [this, &keys](CheckedTarget target) {
-        const QString key = targetKey(target.node, target.target);
+    const auto add = [this, &paths, &keys](CheckedTarget target) {
+        const QString key = targetKey(target.node, target.target, paths);
         if (!keys.contains(key)) {
             keys.insert(key);
             target.id = ++m_nextTargetId;
@@ -2835,7 +2912,7 @@ void COpyController::checkTargets()
     for (CheckedTarget &target : m_targets) {
         runTargetJob(target, false);
     }
-    Q_EMIT targetsChanged();
+    m_targetRows.scheduleUpdate();
 }
 
 void COpyController::deleteTargets(const QVariantList &ids)
@@ -2869,7 +2946,7 @@ void COpyController::deleteTargets(const QVariantList &ids)
     if (started == 0 && !ids.isEmpty()) {
         appendLog(QStringLiteral("Nothing to delete."));
     }
-    Q_EMIT targetsChanged();
+    m_targetRows.scheduleUpdate();
 }
 
 COpyTargets::Target COpyController::copyTarget(const PlannedCopy &copy)
@@ -2902,13 +2979,6 @@ COpyTargets::Target COpyController::sourceTarget(const Manifest &manifest)
         target.folder = manifest.path;
     }
     return target;
-}
-
-QString COpyController::targetKey(const QString &node, const COpyTargets::Target &target)
-{
-    return QStringList { node.toCaseFolded(), comparisonPath(target.folder), target.pattern.toCaseFolded(),
-        target.recursive ? QStringLiteral("recursive") : QString() }
-        .join(QLatin1Char('\n'));
 }
 
 QString COpyController::targetPath(const COpyTargets::Target &target)
@@ -2994,16 +3064,14 @@ void COpyController::finishTargetJob(int targetId, bool removed, const COpyTarge
         appendLog(QStringLiteral("Check finished: %1 of %2 already exist, %3 cannot be reached.")
                 .arg(present).arg(m_targets.size()).arg(unreachable));
     }
-    Q_EMIT targetsChanged();
+    if (targetsBusy()) {
+        m_targetRows.schedulePacedUpdate();
+    } else {
+        m_targetRows.scheduleUpdate();
+    }
     // Nothing is left to copy from a deleted source.
     if (sourceDeleted) {
-        const int manifestId = target.manifestId;
-        const auto source = std::find_if(m_manifests.cbegin(), m_manifests.cend(), [manifestId](const Manifest &manifest) {
-            return manifest.id == manifestId;
-        });
-        if (source != m_manifests.cend()) {
-            removeManifest(static_cast<int>(source - m_manifests.cbegin()));
-        }
+        removeManifest(target.manifestId);
     }
 }
 
@@ -3342,36 +3410,31 @@ QString COpyController::effectiveNodeName(const QString &identifier) const
     return m_outputNodes.value(identifier, m_outputNodes.value(kDefaultIdentifier));
 }
 
-QString COpyController::manifestStatus(const Manifest &manifest) const
+QHash<int, COpyController::SourceTasks> COpyController::sourceTasks() const
+{
+    QHash<int, SourceTasks> result;
+    for (const CopyTask &task : m_tasks) {
+        SourceTasks &tasks = result[task.manifestId];
+        tasks.active |= task.status == TaskStatus::Pending || task.status == TaskStatus::Running;
+        tasks.failed |= task.status == TaskStatus::Failed || task.status == TaskStatus::Stopped;
+        tasks.busy |= task.status == TaskStatus::Running || task.process;
+    }
+    return result;
+}
+
+QString COpyController::manifestStatus(const Manifest &manifest, const QHash<int, SourceTasks> &tasks)
 {
     if (!manifest.queued) {
         return QStringLiteral("Ready");
     }
-    bool any = false;
-    bool active = false;
-    bool problems = false;
-    for (const CopyTask &task : m_tasks) {
-        if (task.manifestId != manifest.id) {
-            continue;
-        }
-        any = true;
-        active |= task.status == TaskStatus::Pending || task.status == TaskStatus::Running;
-        problems |= task.status == TaskStatus::Failed || task.status == TaskStatus::Stopped;
-    }
-    if (!any) {
+    const auto own = tasks.constFind(manifest.id);
+    if (own == tasks.cend()) {
         return QStringLiteral("No destinations");
     }
-    if (active) {
+    if (own->active) {
         return QStringLiteral("Copying");
     }
-    return problems ? QStringLiteral("Errors") : QStringLiteral("Copied");
-}
-
-bool COpyController::manifestBusy(int manifestId) const
-{
-    return std::any_of(m_tasks.cbegin(), m_tasks.cend(), [manifestId](const CopyTask &task) {
-        return task.manifestId == manifestId && (task.status == TaskStatus::Running || task.process);
-    });
+    return own->failed ? QStringLiteral("Errors") : QStringLiteral("Copied");
 }
 
 QString COpyController::expandDestination(const QString &destination, const QString &folderName, const QString &jobName,
@@ -3675,7 +3738,7 @@ void COpyController::startTask(CopyTask &task)
         .arg(task.jobName, task.source, arguments.at(1), task.filePattern,
             task.accountName.isEmpty() ? QString() : QStringLiteral(" as account '%1'").arg(task.accountName),
             arguments.mid(2).join(QLatin1Char(' '))));
-    scheduleTasksChanged();
+    m_taskRows.schedulePacedUpdate();
     runner->start(arguments, task.accountName);
 }
 
@@ -3699,6 +3762,12 @@ COpyTargets::SourceQuery COpyController::sourceQuery(const CopyTask &task)
         query.accountName = task.accountName;
     }
     return query;
+}
+
+bool COpyController::isListedBy(const CopyTask &task, const COpyTargets::SourceQuery &query)
+{
+    // The first two tell most tasks apart, without setting up a query for each of them.
+    return task.source == query.folder && task.filePattern == query.pattern && sourceQuery(task) == query;
 }
 
 void COpyController::listSource(CopyTask &task)
@@ -3741,11 +3810,11 @@ void COpyController::finishListing(int listingId, const QSharedPointer<const COp
         appendLog(QStringLiteral("Could not list %1 for the progress: %2").arg(QDir::toNativeSeparators(listing->query.folder), files->error));
     }
     for (CopyTask &task : m_tasks) {
-        if (task.status == TaskStatus::Running && sourceQuery(task) == listing->query) {
+        if (task.status == TaskStatus::Running && isListedBy(task, listing->query)) {
             setSourceFiles(task, files);
         }
     }
-    scheduleTasksChanged();
+    m_taskRows.schedulePacedUpdate();
 }
 
 void COpyController::setSourceFiles(CopyTask &task, const QSharedPointer<const COpyTargets::SourceFiles> &files)
@@ -3766,7 +3835,7 @@ void COpyController::releaseListings()
 {
     m_listings.removeIf([this](const SourceListing &listing) {
         const bool needed = std::any_of(m_tasks.cbegin(), m_tasks.cend(), [&listing](const CopyTask &task) {
-            return (task.status == TaskStatus::Pending || task.status == TaskStatus::Running) && sourceQuery(task) == listing.query;
+            return (task.status == TaskStatus::Pending || task.status == TaskStatus::Running) && isListedBy(task, listing.query);
         });
         if (!needed) {
             listing.cancelled->store(true);
@@ -3837,7 +3906,7 @@ void COpyController::handleTaskOutput(int taskId, const QString &text)
         }
     }
     addCopiedBytes(*task, copiedBefore);
-    scheduleTasksChanged();
+    m_taskRows.schedulePacedUpdate();
 }
 
 void COpyController::notePassedFile(CopyTask &task, const QString &file)
@@ -3907,8 +3976,8 @@ void COpyController::finishTask(int taskId, int exitCode, const QString &failure
 
     releaseListings();
     releaseFinishedManifests();
-    Q_EMIT manifestsChanged();
-    scheduleTasksChanged();
+    m_manifestRows.schedulePacedUpdate();
+    m_taskRows.schedulePacedUpdate();
     // Queued: a task can fail synchronously inside start() while pumpQueue() iterates.
     QMetaObject::invokeMethod(this, &COpyController::pumpQueue, Qt::QueuedConnection);
 }
@@ -3917,11 +3986,10 @@ void COpyController::releaseFinishedManifests()
 {
     // Sources whose copies are all finished are ready again, so Start copies them once more
     // (only changed files, since robocopy skips unchanged ones).
+    const QHash<int, SourceTasks> tasks = sourceTasks();
     for (Manifest &manifest : m_manifests) {
-        if (manifest.queued && std::none_of(m_tasks.cbegin(), m_tasks.cend(), [&manifest](const CopyTask &task) {
-                return task.manifestId == manifest.id
-                    && (task.status == TaskStatus::Pending || task.status == TaskStatus::Running || task.process);
-            })) {
+        const SourceTasks own = tasks.value(manifest.id);
+        if (!own.active && !own.busy) {
             manifest.queued = false;
         }
     }
@@ -3950,6 +4018,9 @@ void COpyController::updateRunning()
         m_copyRate = m_runElapsedMs > 0 ? m_runCopiedBytes * 1000.0 / m_runElapsedMs : -1.0;
         // Tasks started from now on belong to the next run.
         ++m_run;
+        // Show how the last copies ended without a pause.
+        m_manifestRows.scheduleUpdate();
+        m_taskRows.scheduleUpdate();
     }
     Q_EMIT runningChanged();
     Q_EMIT copyStatsChanged();
@@ -4011,8 +4082,9 @@ double COpyController::sampledRate(const RateSamples &samples, qint64 bytes, qin
     return bytes > 0 ? bytes * 1000.0 / elapsedMs : -1.0;
 }
 
-qint64 COpyController::estimatedTaskBytes(const CopyTask &pending) const
+COpyController::CopyEstimates COpyController::copyEstimates() const
 {
+    CopyEstimates estimates;
     qint64 sum = 0;
     int count = 0;
     for (const CopyTask &task : m_tasks) {
@@ -4028,14 +4100,17 @@ qint64 COpyController::estimatedTaskBytes(const CopyTask &pending) const
             }
             expected = taskCopiedBytes(task) + remaining;
         }
-        // A copy of the same source to another node is the best guess.
-        if (task.source == pending.source && task.filePattern == pending.filePattern && task.mirror == pending.mirror) {
-            return expected;
+        const QPair<QString, QString> source { task.source, task.filePattern };
+        if (!estimates.bySource.contains(source)) {
+            estimates.bySource.insert(source, expected);
         }
         sum += expected;
         ++count;
     }
-    return count > 0 ? sum / count : -1;
+    if (count > 0) {
+        estimates.average = sum / count;
+    }
+    return estimates;
 }
 
 void COpyController::addCopiedBytes(CopyTask &task, qint64 before)
@@ -4081,8 +4156,12 @@ void COpyController::sampleCopyStats()
             const qint64 remaining = taskRemainingBytes(task);
             known &= remaining >= 0;
             remainingBytes += std::max<qint64>(0, remaining);
-        } else if (task.status == TaskStatus::Pending) {
-            const qint64 estimate = task.multithreaded ? -1 : estimatedTaskBytes(task);
+        }
+    }
+    const CopyEstimates estimates = copyEstimates();
+    for (const CopyTask &task : std::as_const(m_tasks)) {
+        if (task.status == TaskStatus::Pending) {
+            const qint64 estimate = task.multithreaded ? -1 : estimates.bySource.value({ task.source, task.filePattern }, estimates.average);
             known &= estimate >= 0;
             remainingBytes += std::max<qint64>(0, estimate);
         }
@@ -4101,14 +4180,7 @@ void COpyController::sampleCopyStats()
     }
     Q_EMIT copyStatsChanged();
     // Elapsed times change without robocopy output too.
-    scheduleTasksChanged();
-}
-
-void COpyController::scheduleTasksChanged()
-{
-    if (!m_tasksChangedTimer.isActive()) {
-        m_tasksChangedTimer.start();
-    }
+    m_taskRows.schedulePacedUpdate();
 }
 
 void COpyController::appendLog(const QString &text)
