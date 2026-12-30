@@ -220,17 +220,6 @@ QStringList copyKey(const QString &source, const QString &destination, const QSt
     return { comparisonPath(source), comparisonPath(destination), pattern.toCaseFolded(), mirror ? QStringLiteral("mirror") : QStringLiteral("file") };
 }
 
-// Key of a source file, for both the scanned paths and the full paths robocopy lists (/FP).
-QString scanKey(const QString &path)
-{
-    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(path));
-#ifdef Q_OS_WIN
-    return clean.toCaseFolded();
-#else
-    return clean;
-#endif
-}
-
 // Order of names shown in lists: alphabetical in the user's language, so that Swedish
 // names end with "Å, Ä, Ö" instead of following character codes ("Ä, Å, Ö").
 bool displayNameLess(const QString &a, const QString &b)
@@ -246,6 +235,11 @@ bool displayNameLess(const QString &a, const QString &b)
 // Average throughput window; long enough to even out file boundaries, short enough to
 // follow a change of speed.
 constexpr qint64 kRateWindowMs = 20000;
+
+// The log shows its last lines. Laying out 1,000 long ones takes about 0.1 s, so new lines are
+// shown together a few times per second instead of one by one.
+constexpr int kMaxLogLines = 1000;
+constexpr int kLogUpdateMs = 250;
 
 // C-Opy decides about mirroring itself: /MIR for folders, nothing that purges for single files.
 QStringList profileArguments(const QString &arguments)
@@ -526,70 +520,7 @@ QUrl dialogFolderUrl(const QString &lastFolder, const QUrl &fallback = QUrl())
     return lastFolder.isEmpty() ? fallback : QUrl::fromLocalFile(QDir::fromNativeSeparators(lastFolder));
 }
 
-// Robocopy-style name patterns (case-insensitive, * and ?) as one regular expression.
-QRegularExpression namePatterns(const QStringList &patterns)
-{
-    QStringList expressions;
-    for (const QString &pattern : patterns) {
-        expressions << QRegularExpression::wildcardToRegularExpression(pattern, QRegularExpression::UnanchoredWildcardConversion);
-    }
-    return QRegularExpression(QStringLiteral("^(?:%1)$").arg(expressions.join(QLatin1Char('|'))), QRegularExpression::CaseInsensitiveOption);
-}
-
 } // namespace
-
-QSharedPointer<const COpyController::SourceScan> COpyController::scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden,
-    bool skipSourceControl, bool indexFiles, const std::atomic_bool *cancel)
-{
-    auto scan = QSharedPointer<SourceScan>::create();
-    // Robocopy's /XD and /XF match names at any depth, but never the source folder itself.
-    static const QRegularExpression excludedFolders = namePatterns(sourceControlFolders());
-    static const QRegularExpression excludedFiles = namePatterns(sourceControlFiles());
-    // Same order as robocopy, so a listed file marks every file before it as passed.
-    QStringList folders { source };
-    while (!folders.isEmpty() && !(cancel && *cancel)) {
-        const QString folder = folders.takeLast();
-        QDirIterator files(folder, { pattern }, QDir::Files | QDir::Hidden | QDir::System | QDir::NoSymLinks);
-        while (files.hasNext() && !(cancel && *cancel)) {
-            const QFileInfo info = files.nextFileInfo();
-            bool excluded = info.isJunction() || (skipSourceControl && excludedFiles.match(info.fileName()).hasMatch());
-            if (skipHidden) {
-#ifdef Q_OS_WIN
-                // QDir::System means special entries, not FILE_ATTRIBUTE_SYSTEM.
-                const QString native = windowsFilePath(info.filePath());
-                const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(native.utf16()));
-                excluded |= attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM));
-#else
-                excluded |= info.isHidden();
-#endif
-            }
-            if (!excluded) {
-                // The size comes with the directory listing; no extra file access.
-                scan->totalBytes += info.size();
-                if (indexFiles) {
-                    scan->fileIndex.insert(scanKey(info.filePath()), scan->fileCount);
-                    scan->fileEnds << scan->totalBytes;
-                }
-                ++scan->fileCount;
-            }
-        }
-        if (recursive) {
-            // /XA:SH filters file attributes, not the attributes of their parent folders.
-            QStringList subfolders;
-            QDirIterator dirs(folder, QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-            while (dirs.hasNext()) {
-                const QFileInfo info = dirs.nextFileInfo();
-                if (!info.isJunction() && !(skipSourceControl && excludedFolders.match(info.fileName()).hasMatch())) {
-                    subfolders << info.filePath();
-                }
-            }
-            // Reversed onto the stack, so the first subfolder is visited next.
-            std::reverse(subfolders.begin(), subfolders.end());
-            folders << subfolders;
-        }
-    }
-    return scan;
-}
 
 COpyController::COpyController(QObject *parent)
     : QObject(parent)
@@ -598,6 +529,9 @@ COpyController::COpyController(QObject *parent)
     m_tasksChangedTimer.setSingleShot(true);
     m_tasksChangedTimer.setInterval(100);
     connect(&m_tasksChangedTimer, &QTimer::timeout, this, &COpyController::tasksChanged);
+    m_logChangedTimer.setSingleShot(true);
+    m_logChangedTimer.setInterval(kLogUpdateMs);
+    connect(&m_logChangedTimer, &QTimer::timeout, this, &COpyController::logTextChanged);
     m_statsTimer.setInterval(1000);
     connect(&m_statsTimer, &QTimer::timeout, this, &COpyController::sampleCopyStats);
     // The planned copies follow the sources, the mapping, the nodes and the profiles.
@@ -638,10 +572,10 @@ COpyController::COpyController(QObject *parent)
 
 COpyController::~COpyController()
 {
-    // Checks, deletes and listings post their results to this object; let them end first.
     m_targetsCancelled->store(true);
-    m_scansCancelled->store(true);
-    m_targetPool.waitForDone();
+    for (const SourceListing &listing : std::as_const(m_listings)) {
+        listing.cancelled->store(true);
+    }
     for (CopyTask &task : m_tasks) {
         if (task.process) {
             // The runner terminates its robocopy process and waits for it.
@@ -650,6 +584,9 @@ COpyController::~COpyController()
             task.process = nullptr;
         }
     }
+    // Checks, deletes and listings post their results to this object; let them end first. That
+    // can take a while when a node no longer answers.
+    m_targetPool.waitForDone();
 }
 
 QVariantList COpyController::manifests() const
@@ -1304,7 +1241,8 @@ QVariantList COpyController::tasks() const
             } else if (task.totalFiles > 0) {
                 progress = std::min(1.0, (std::max(0, task.filesStarted - 1) + task.fileProgress) / task.totalFiles);
             } else {
-                progress = task.fileProgress;
+                // Not listed yet, or nothing to copy.
+                progress = -1.0;
             }
             break;
         case TaskStatus::Done:
@@ -1416,7 +1354,14 @@ QString COpyController::formatDataSize(qint64 bytes) const
 
 QString COpyController::logText() const
 {
-    return m_logText;
+    QString text;
+    if (m_droppedLogLines > 0) {
+        text = QStringLiteral("(%1 older line(s) are no longer shown)\n").arg(m_droppedLogLines);
+    }
+    for (const QString &line : m_logLines) {
+        text += line + QLatin1Char('\n');
+    }
+    return text;
 }
 
 QString COpyController::settingsFilePath() const
@@ -2687,14 +2632,13 @@ void COpyController::stopCopy()
             if (task.process) {
                 task.process->kill();
             }
-            // A listing still running on a node is ignored when it ends.
-            task.scanning = false;
             ++stopped;
         }
     }
     if (stopped > 0) {
         appendLog(QStringLiteral("Stopped %1 copy task(s).").arg(stopped));
     }
+    releaseListings();
     releaseFinishedManifests();
     Q_EMIT manifestsChanged();
     scheduleTasksChanged();
@@ -3065,7 +3009,9 @@ void COpyController::finishTargetJob(int targetId, bool removed, const COpyTarge
 
 void COpyController::clearLog()
 {
-    m_logText.clear();
+    m_logLines.clear();
+    m_droppedLogLines = 0;
+    m_logChangedTimer.stop();
     Q_EMIT logTextChanged();
 }
 
@@ -3655,7 +3601,7 @@ COpyController::CopyTask *COpyController::taskById(int id)
 void COpyController::pumpQueue()
 {
     int runningCount = static_cast<int>(std::count_if(m_tasks.cbegin(), m_tasks.cend(), [](const CopyTask &task) {
-        return task.process != nullptr || task.scanning;
+        return task.process != nullptr;
     }));
     for (int i = 0; i < m_tasks.size() && runningCount < m_maxParallel; ++i) {
         if (m_tasks[i].status == TaskStatus::Pending) {
@@ -3668,79 +3614,11 @@ void COpyController::pumpQueue()
 
 void COpyController::startTask(CopyTask &task)
 {
-    task.status = TaskStatus::Running;
-    task.message.clear();
-    // Mirroring includes subfolders. Robocopy lists only the files it copies, so unchanged
-    // files keep the progress below 100 % until the task is done.
-    // Tasks that copy the same source to other destinations share one scan.
-    task.scan.reset();
-    for (const CopyTask &other : std::as_const(m_tasks)) {
-        if (other.process && other.scan && other.source == task.source && other.filePattern == task.filePattern
-            && other.mirror == task.mirror && other.skipHidden == task.skipHidden
-            && other.skipSourceControl == task.skipSourceControl && other.multithreaded == task.multithreaded) {
-            task.scan = other.scan;
-            break;
-        }
-    }
-    if (!task.scan && task.remoteSource) {
-        // A source on a node is listed on a worker thread, with the account robocopy uses, so
-        // a slow or unreachable node does not hold up the window. Robocopy starts afterwards.
-        task.scanning = true;
-        task.message = QStringLiteral("Listing the source on the node…");
-        const int taskId = task.id;
-        const int attempt = ++task.scanAttempt;
-        const QString source = task.source;
-        const QString pattern = task.filePattern;
-        const QString account = task.accountName;
-        const bool recursive = task.mirror;
-        const bool skipHidden = task.skipHidden;
-        const bool skipSourceControl = task.skipSourceControl;
-        const bool indexFiles = !task.multithreaded;
-        const std::shared_ptr<std::atomic_bool> cancelled = m_scansCancelled;
-        m_targetPool.start([this, taskId, attempt, source, pattern, account, recursive, skipHidden, skipSourceControl, indexFiles, cancelled]() {
-            QSharedPointer<const SourceScan> scan;
-            QString error;
-            COpyTargets::runAs(account, [&]() {
-                scan = scanSource(source, pattern, recursive, skipHidden, skipSourceControl, indexFiles, cancelled.get());
-            }, &error);
-            QMetaObject::invokeMethod(this, [this, taskId, attempt, scan, error]() {
-                finishScan(taskId, attempt, scan, error);
-            }, Qt::QueuedConnection);
-        });
-        scheduleTasksChanged();
-        return;
-    }
-    if (!task.scan) {
-        task.scan = scanSource(task.source, task.filePattern, task.mirror, task.skipHidden, task.skipSourceControl, !task.multithreaded);
-    }
-    launchTask(task);
-}
-
-void COpyController::finishScan(int taskId, int attempt, const QSharedPointer<const SourceScan> &scan, const QString &error)
-{
-    CopyTask *task = taskById(taskId);
-    // Stopped, retried or removed while listing.
-    if (!task || !task->scanning || task->scanAttempt != attempt) {
-        return;
-    }
-    task->scanning = false;
-    if (!error.isEmpty()) {
-        // Robocopy reports whether it can use the account itself; only the progress is unknown.
-        appendLog(QStringLiteral("[%1] Could not list %2 before copying: %3").arg(task->jobName, QDir::toNativeSeparators(task->source), error));
-    }
-    if (scan) {
-        task->scan = scan;
-    } else {
-        task->scan = QSharedPointer<SourceScan>::create();
-    }
-    launchTask(*task);
-}
-
-void COpyController::launchTask(CopyTask &task)
-{
     const int taskId = task.id;
-    task.totalFiles = task.scan->fileCount;
-    task.totalBytes = task.scan->totalBytes;
+    task.status = TaskStatus::Running;
+    task.totalFiles = 0;
+    task.totalBytes = 0;
+    task.sourceFiles.reset();
     task.filesStarted = 0;
     task.startedFiles.clear();
     task.fileProgress = 0.0;
@@ -3757,9 +3635,12 @@ void COpyController::launchTask(CopyTask &task)
     task.rateSamples.clear();
     task.elapsedMs = 0;
     task.clock.start();
+    task.errors = RobocopyErrors(task.multithreaded);
     task.outputBuffer.clear();
     // The progress bar and the file count show a running copy; message is left for errors.
     task.message.clear();
+    // Robocopy does not wait for this: listing a node can take longer than the copy itself.
+    listSource(task);
 
     QStringList arguments {
         robocopyFolderArgument(task.source),
@@ -3798,6 +3679,102 @@ void COpyController::launchTask(CopyTask &task)
     runner->start(arguments, task.accountName);
 }
 
+COpyTargets::SourceQuery COpyController::sourceQuery(const CopyTask &task)
+{
+    COpyTargets::SourceQuery query;
+    query.folder = task.source;
+    query.pattern = task.filePattern;
+    // Mirroring includes subfolders.
+    query.recursive = task.mirror;
+    query.skipHidden = task.skipHidden;
+    if (task.skipSourceControl) {
+        query.excludedFolders = sourceControlFolders();
+        query.excludedFiles = sourceControlFiles();
+    }
+    // Robocopy with /MT lists files when it queues them and works on several folders at once, so
+    // the position of a file tells nothing there.
+    query.indexFiles = !task.multithreaded;
+    // A source on this computer does not need the account of the node it is copied to.
+    if (task.remoteSource) {
+        query.accountName = task.accountName;
+    }
+    return query;
+}
+
+void COpyController::listSource(CopyTask &task)
+{
+    const COpyTargets::SourceQuery query = sourceQuery(task);
+    // Tasks that copy the same source to other destinations share one listing.
+    for (const SourceListing &listing : std::as_const(m_listings)) {
+        if (listing.query == query) {
+            if (listing.files) {
+                setSourceFiles(task, listing.files);
+            }
+            return;
+        }
+    }
+    SourceListing listing;
+    listing.id = ++m_nextListingId;
+    listing.query = query;
+    m_listings << listing;
+    m_targetPool.start([this, listingId = listing.id, query, cancelled = listing.cancelled]() {
+        const QSharedPointer<const COpyTargets::SourceFiles> files
+            = QSharedPointer<COpyTargets::SourceFiles>::create(COpyTargets::listSource(query, *cancelled));
+        QMetaObject::invokeMethod(this, [this, listingId, files]() {
+            finishListing(listingId, files);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void COpyController::finishListing(int listingId, const QSharedPointer<const COpyTargets::SourceFiles> &files)
+{
+    const auto listing = std::find_if(m_listings.begin(), m_listings.end(), [listingId](const SourceListing &candidate) {
+        return candidate.id == listingId;
+    });
+    // Released: the tasks that needed it have ended.
+    if (listing == m_listings.end()) {
+        return;
+    }
+    listing->files = files;
+    if (!files->error.isEmpty()) {
+        // Robocopy reports whether it can use the account itself; only the progress is unknown.
+        appendLog(QStringLiteral("Could not list %1 for the progress: %2").arg(QDir::toNativeSeparators(listing->query.folder), files->error));
+    }
+    for (CopyTask &task : m_tasks) {
+        if (task.status == TaskStatus::Running && sourceQuery(task) == listing->query) {
+            setSourceFiles(task, files);
+        }
+    }
+    scheduleTasksChanged();
+}
+
+void COpyController::setSourceFiles(CopyTask &task, const QSharedPointer<const COpyTargets::SourceFiles> &files)
+{
+    if (!files->error.isEmpty()) {
+        return;
+    }
+    // Robocopy lists only the files it copies, so unchanged files keep the progress below 100 %
+    // until the task is done.
+    task.sourceFiles = files;
+    task.totalFiles = files->fileCount;
+    task.totalBytes = files->totalBytes;
+    // Robocopy may be well on its way already.
+    notePassedFile(task, task.currentFile);
+}
+
+void COpyController::releaseListings()
+{
+    m_listings.removeIf([this](const SourceListing &listing) {
+        const bool needed = std::any_of(m_tasks.cbegin(), m_tasks.cend(), [&listing](const CopyTask &task) {
+            return (task.status == TaskStatus::Pending || task.status == TaskStatus::Running) && sourceQuery(task) == listing.query;
+        });
+        if (!needed) {
+            listing.cancelled->store(true);
+        }
+        return !needed;
+    });
+}
+
 void COpyController::handleTaskOutput(int taskId, const QString &text)
 {
     CopyTask *task = taskById(taskId);
@@ -3825,6 +3802,7 @@ void COpyController::handleTaskOutput(int taskId, const QString &text)
             }
             continue;
         }
+        task->errors.readLine(line);
         if (line.startsWith(QStringLiteral("New File")) || line.startsWith(QStringLiteral("Newer"))
             || line.startsWith(QStringLiteral("Older")) || line.startsWith(QStringLiteral("Changed"))) {
             // Only counted for the progress bar; file names are not shown.
@@ -3842,12 +3820,7 @@ void COpyController::handleTaskOutput(int taskId, const QString &text)
             if (!task->startedFiles.contains(file)) {
                 task->startedFiles.insert(file);
                 task->listedBytes += size;
-                if (!task->multithreaded && task->scan) {
-                    const int index = task->scan->fileIndex.value(scanKey(file), -1);
-                    if (index >= 0) {
-                        task->passedBytes = std::max(task->passedBytes, task->scan->fileEnds.at(index));
-                    }
-                }
+                notePassedFile(*task, file);
             }
             task->filesStarted = static_cast<int>(task->startedFiles.size());
             continue;
@@ -3867,16 +3840,27 @@ void COpyController::handleTaskOutput(int taskId, const QString &text)
     scheduleTasksChanged();
 }
 
+void COpyController::notePassedFile(CopyTask &task, const QString &file)
+{
+    if (!task.sourceFiles || task.multithreaded) {
+        return;
+    }
+    const int index = task.sourceFiles->fileIndex.value(COpyTargets::fileKey(file), -1);
+    if (index >= 0) {
+        task.passedBytes = std::max(task.passedBytes, task.sourceFiles->fileEnds.at(index));
+    }
+}
+
 void COpyController::finishTask(int taskId, int exitCode, const QString &failure)
 {
     CopyTask *task = taskById(taskId);
     if (!task || !task->process) {
         return;
     }
-    const bool success = failure.isEmpty() && exitCode >= 0 && exitCode < 8;
+    const bool copiedAllListed = failure.isEmpty() && exitCode >= 0 && exitCode < 8;
     const qint64 copiedBefore = taskCopiedBytes(*task);
     // Every listed file is finished only when robocopy succeeded.
-    if (success && task->status == TaskStatus::Running) {
+    if (copiedAllListed && task->status == TaskStatus::Running) {
         task->doneBytes = task->listedBytes;
         task->writtenBytes = task->listedBytes;
     } else {
@@ -3889,17 +3873,30 @@ void COpyController::finishTask(int taskId, int exitCode, const QString &failure
     task->process = nullptr;
     task->exitCode = exitCode;
     task->elapsedMs = task->clock.elapsed();
-    task->scan.reset();
+    task->sourceFiles.reset();
     task->currentFile.clear();
     task->currentFileBytes = 0;
     task->fileProgress = 0.0;
     addCopiedBytes(*task, copiedBefore);
 
     if (task->status == TaskStatus::Running) {
-        task->status = success ? TaskStatus::Done : TaskStatus::Failed;
-        task->message = failure.isEmpty()
-            ? QStringLiteral("%1 (exit code %2)").arg(robocopyExitText(exitCode)).arg(exitCode)
-            : failure;
+        // The exit code can be below 8 ("success") although robocopy could not delete extra files
+        // or folders, or gave up on a folder that it could not open or create.
+        QStringList problems;
+        if (!copiedAllListed) {
+            problems << (failure.isEmpty() ? robocopyExitText(exitCode) : failure);
+        } else if (const QString abandoned = task->errors.abandoned(); !abandoned.isEmpty()) {
+            problems << QStringLiteral("not everything was copied: %1").arg(abandoned);
+        }
+        if (task->errors.undeletedCount() > 0) {
+            problems << QStringLiteral("%1 extra item(s) could not be deleted, first %2")
+                            .arg(task->errors.undeletedCount()).arg(task->errors.firstUndeleted());
+        }
+        task->status = problems.isEmpty() ? TaskStatus::Done : TaskStatus::Failed;
+        task->message = problems.isEmpty() ? robocopyExitText(exitCode) : problems.join(QStringLiteral("; "));
+        if (failure.isEmpty()) {
+            task->message += QStringLiteral(" (exit code %1)").arg(exitCode);
+        }
         const qint64 copied = taskCopiedBytes(*task);
         appendLog(QStringLiteral("[%1] %2 \u2192 %3: %4, %5 copied in %6%7")
             .arg(task->jobName, task->identifier, QDir::toNativeSeparators(task->destination), task->message,
@@ -3908,6 +3905,7 @@ void COpyController::finishTask(int taskId, int exitCode, const QString &failure
                                                   : QString()));
     }
 
+    releaseListings();
     releaseFinishedManifests();
     Q_EMIT manifestsChanged();
     scheduleTasksChanged();
@@ -3983,7 +3981,7 @@ qint64 COpyController::taskProcessedBytes(const CopyTask &task)
 
 qint64 COpyController::taskRemainingBytes(const CopyTask &task)
 {
-    if (!task.scan || task.multithreaded) {
+    if (!task.sourceFiles || task.multithreaded) {
         return -1;
     }
     const qint64 listedLeft = std::max<qint64>(0, task.listedBytes - taskCopiedBytes(task));
@@ -4116,6 +4114,12 @@ void COpyController::scheduleTasksChanged()
 void COpyController::appendLog(const QString &text)
 {
     qInfo().noquote() << text;
-    m_logText += QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + text + QLatin1Char('\n');
-    Q_EMIT logTextChanged();
+    m_logLines << QTime::currentTime().toString(QStringLiteral("HH:mm:ss  ")) + text;
+    if (m_logLines.size() > kMaxLogLines) {
+        m_logLines.removeFirst();
+        ++m_droppedLogLines;
+    }
+    if (!m_logChangedTimer.isActive()) {
+        m_logChangedTimer.start();
+    }
 }

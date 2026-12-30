@@ -99,7 +99,7 @@ Sometimes a node has the newer version, for example when a show was edited on a 
 - The file or folder does not have to exist here yet. Open it on the node through its drive share (for example `\\10.0.0.5\d$\Media\Show` in the folder dialog, or by dropping it on the window): C-Opy copies it to the same path on this computer (`D:\Media\Show`) and selects that node. A path that does not exist here can also be given on the command line or loaded from **Recent…**; C-Opy then looks for it on the node.
 - Manifests are only copied to the nodes. In reverse, their outputs are listed in **Planned copies** as skipped.
 - **Planned copies** shows each copy as *Show ← node* with where it comes from. **Check nodes** lists what is on the node (the source) and on this computer (the destination). **Delete all…** deletes what was found on this computer; deleting on the node is offered as **Also delete the source on &lt;node&gt;**, off by default. Deleting the copy on this computer keeps it in step 1, since that is where the copy goes.
-- Before copying, the source on the node is listed in the background (with the copy's account), for the progress and the time left, so a slow node does not hold up the window.
+- Files here that are open in another program, or that your Windows user may not delete, cannot be removed. The copy is then shown as **Failed**, see [below](#robocopy-profiles-and-mirroring). The stored account of the node is only used on the network, not for the files on this computer.
 
 C-Opy always starts in the normal direction, copying to the nodes; reverse is not saved.
 
@@ -117,7 +117,11 @@ Because mirroring removes everything else in the destination, C-Opy refuses to m
 
 C-Opy also refuses overlapping source and destination folders, including destinations inside the source or its parents. Duplicate source/destination jobs are skipped, including copies already queued or running. Junctions and symbolic links are excluded (`/XJ`), preventing links from expanding the copy into other folders or back into the source.
 
-The log labels each summary with its destination and the columns **Total**, **Copied**, **Skipped**, **Mismatch**, **FAILED** and **Extras**. **Total** includes files Robocopy skipped; **Copied** is what it transferred. Byte counts are exact (`/BYTES`). Each destination receives its own copy: 1,000 source files sent to two destinations means 2,000 copied files across both tasks.
+A copy is shown as **Failed** when files could not be copied, and also when files or folders that should be removed from the destination could not be deleted (for example because they are open in another program), or when robocopy gave up on a folder it could not open or create. The task then shows how many could not be deleted, and the first one with the reason. Everything else has been copied: fix the cause and press **Retry failed**. Robocopy does not report a folder that should be removed but that it is not allowed to open; such a folder stays without a message.
+
+The log shows the last 1,000 lines. It labels each summary with its destination and the columns **Total**, **Copied**, **Skipped**, **Mismatch**, **FAILED** and **Extras**. **Total** includes files Robocopy skipped; **Copied** is what it transferred. Byte counts are exact (`/BYTES`). Each destination receives its own copy: 1,000 source files sent to two destinations means 2,000 copied files across both tasks.
+
+Robocopy starts right away, while C-Opy lists the source in the background (on a node with the copy's account) to know how much there is to copy. Until that is done, the progress bar moves back and forth and only the number of files so far is shown.
 
 While copying, step 5 shows the elapsed time and the current speed for every task and for the whole copy. The speed is measured from the bytes robocopy has written over the last 20 seconds (read from the process's I/O counters, so it also works with `/MT` and `/NP`), and follows changes in network speed. When a task or the whole copy finishes, step 5 and the log show how much was copied, how long it took and the average speed.
 
@@ -130,7 +134,7 @@ The profile arguments come from a **robocopy profile**. Single files (opened fil
 | Large files | `/J /R:2 /W:5 /NDL` | Video files and other large files. Unbuffered I/O (`/J`), progress per file. |
 | Many small files | `/MT:16 /R:2 /W:5 /NDL /NP` | Image sequences and folders with many small files. 16 copy threads per robocopy (`/MT:16`), no per-file progress. |
 
-Both retry twice, five seconds apart, and leave out the directory listing. Edit, add or remove profiles under **Settings**. `/MIR` and `/PURGE` in a profile are ignored, since C-Opy decides about mirroring. Add `/FFT` when the destinations are NAS or Samba shares that round time stamps, so unchanged files are not copied again. Robocopy exit codes below 8 count as success.
+Both retry twice, five seconds apart, and leave out the directory listing. Edit, add or remove profiles under **Settings**. `/MIR` and `/PURGE` in a profile are ignored, since C-Opy decides about mirroring. Add `/FFT` when the destinations are NAS or Samba shares that round time stamps, so unchanged files are not copied again.
 
 The profiles are saved in `robocopy-profiles.json` next to the settings file (`%LOCALAPPDATA%\C-Opy\robocopy-profiles.json`). Until you save them, the built-in profiles are used.
 

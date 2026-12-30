@@ -16,6 +16,30 @@ class QProcess;
 class QThread;
 class QWinEventNotifier;
 
+// The errors in robocopy's output that its exit code can leave out. The code is below 8
+// ("success") also when robocopy could not delete extra files or folders, or gave up on a folder
+// that it could not open or create.
+class RobocopyErrors {
+public:
+    explicit RobocopyErrors(bool multithreaded = false);
+
+    void readLine(const QString &line);
+
+    // Extra files and folders that were not deleted, and the path and reason of the first one.
+    int undeletedCount() const { return m_undeletedCount; }
+    QString firstUndeleted() const { return m_firstUndeleted; }
+    // The first other error that robocopy gave up on; empty without one.
+    QString abandoned() const { return m_abandoned.isEmpty() ? m_open : m_abandoned; }
+
+private:
+    bool m_multithreaded;
+    int m_undeletedCount = 0;
+    QString m_firstUndeleted;
+    // The last error, until robocopy waits to try again.
+    QString m_open;
+    QString m_abandoned;
+};
+
 // Runs one robocopy process, either as the current user or with a stored account from
 // COpyCredentials. A stored account is applied as network-only credentials (like
 // "runas /netonly"): only this robocopy process authenticates with it.

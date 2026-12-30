@@ -10,7 +10,9 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QRegularExpression>
 
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -140,7 +142,16 @@ struct Entry {
     std::wstring path;
     DWORD attributes = 0;
     qint64 size = 0;
+    // Only meaningful for a reparse point (isLink).
+    DWORD reparseTag = 0;
 };
+
+// Junctions and symbolic links, which robocopy leaves out (/XJ). It copies other reparse points,
+// such as files kept by OneDrive or deduplication, like any file.
+bool isLeftOutByRobocopy(const Entry &entry)
+{
+    return isLink(entry.attributes) && (entry.reparseTag == IO_REPARSE_TAG_MOUNT_POINT || entry.reparseTag == IO_REPARSE_TAG_SYMLINK);
+}
 
 // The entries of a folder that match a pattern, without "." and "..". Collected first, so
 // they can be deleted without changing the folder while it is listed. Nothing matching is
@@ -160,7 +171,7 @@ DWORD listEntries(const std::wstring &folder, const std::wstring &pattern, std::
             continue;
         }
         entries->push_back({ folder + L"\\" + name, data.dwFileAttributes,
-            static_cast<qint64>((static_cast<quint64>(data.nFileSizeHigh) << 32) | data.nFileSizeLow) });
+            static_cast<qint64>((static_cast<quint64>(data.nFileSizeHigh) << 32) | data.nFileSizeLow), data.dwReserved0 });
     } while (FindNextFileW(find, &data));
     const DWORD error = GetLastError();
     FindClose(find);
@@ -175,6 +186,19 @@ QString displayPath(const std::wstring &path)
         return QStringLiteral("\\\\") + text.mid(8);
     }
     return text.startsWith(QStringLiteral("\\\\?\\")) ? text.mid(4) : text;
+}
+
+// Robocopy-style name patterns (case-insensitive, * and ?) as one regular expression; brackets
+// are ordinary characters, unlike in QRegularExpression::wildcardToRegularExpression().
+QRegularExpression namePatterns(const QStringList &patterns)
+{
+    QStringList expressions;
+    for (const QString &pattern : patterns) {
+        expressions << QRegularExpression::escape(pattern)
+                           .replace(QStringLiteral("\\*"), QStringLiteral(".*"))
+                           .replace(QStringLiteral("\\?"), QStringLiteral("."));
+    }
+    return QRegularExpression(QStringLiteral("^(?:%1)$").arg(expressions.join(QLatin1Char('|'))), QRegularExpression::CaseInsensitiveOption);
 }
 
 void keepFirstError(QString *error, DWORD code, const std::wstring &path)
@@ -380,6 +404,77 @@ bool remove(const Target &target, const std::atomic_bool &cancel, QString *error
     Q_UNUSED(cancel)
     *error = QStringLiteral("deleting destinations requires Windows");
     return false;
+#endif
+}
+
+SourceFiles listSource(const SourceQuery &query, const std::atomic_bool &cancel)
+{
+    SourceFiles result;
+#ifdef Q_OS_WIN
+    NetworkLogon logon;
+    if (!logon.begin(query.accountName, &result.error)) {
+        return result;
+    }
+    const bool everyFile = query.pattern == QStringLiteral("*");
+    const QRegularExpression wantedFiles = namePatterns({ query.pattern });
+    const QRegularExpression excludedFiles = namePatterns(query.excludedFiles);
+    const QRegularExpression excludedFolders = namePatterns(query.excludedFolders);
+    std::wstring root = nativePath(query.folder);
+    // A drive or share root can end with a separator. Windows does not list the subfolders of a
+    // share with a second one.
+    if (root.ends_with(L'\\')) {
+        root.pop_back();
+    }
+    // A stack: the folder to visit next is last.
+    std::vector<std::wstring> folders { root };
+    while (!folders.empty() && !cancel) {
+        const std::wstring folder = std::move(folders.back());
+        folders.pop_back();
+        // The attributes and sizes come with the names. Asking for them per file takes a network
+        // round trip each: most of a minute for 170,000 files on a node.
+        std::vector<Entry> entries;
+        listEntries(folder, query.recursive ? std::wstring(L"*") : query.pattern.toStdWString(), &entries);
+        std::vector<std::wstring> subfolders;
+        for (Entry &entry : entries) {
+            if (isLeftOutByRobocopy(entry)) {
+                continue;
+            }
+            const QString name = QString::fromStdWString(entry.path.substr(folder.size() + 1));
+            if (isFolder(entry.attributes)) {
+                // /XA:SH filters file attributes, not the attributes of their parent folders.
+                if (query.recursive && !excludedFolders.match(name).hasMatch()) {
+                    subfolders.push_back(std::move(entry.path));
+                }
+                continue;
+            }
+            if ((query.skipHidden && (entry.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)))
+                || (!everyFile && !wantedFiles.match(name).hasMatch()) || excludedFiles.match(name).hasMatch()) {
+                continue;
+            }
+            result.totalBytes += entry.size;
+            if (query.indexFiles) {
+                result.fileIndex.insert(fileKey(displayPath(entry.path)), result.fileCount);
+                result.fileEnds << result.totalBytes;
+            }
+            ++result.fileCount;
+        }
+        folders.insert(folders.end(), std::make_move_iterator(subfolders.rbegin()), std::make_move_iterator(subfolders.rend()));
+    }
+#else
+    Q_UNUSED(query)
+    Q_UNUSED(cancel)
+    result.error = QStringLiteral("listing a source requires Windows");
+#endif
+    return result;
+}
+
+QString fileKey(const QString &path)
+{
+    const QString clean = QDir::cleanPath(QDir::fromNativeSeparators(path));
+#ifdef Q_OS_WIN
+    return clean.toCaseFolded();
+#else
+    return clean;
 #endif
 }
 

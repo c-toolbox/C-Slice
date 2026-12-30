@@ -148,6 +148,51 @@ bool writesOwnLog(const QStringList &arguments)
 
 } // namespace
 
+RobocopyErrors::RobocopyErrors(bool multithreaded)
+    : m_multithreaded(multithreaded)
+{
+}
+
+void RobocopyErrors::readLine(const QString &line)
+{
+    if (!line.contains(QStringLiteral("ERROR ")) && !line.contains(QStringLiteral("Waiting "))) {
+        return;
+    }
+    // "ERROR 5 (0x00000005) Deleting Extra File D:\Show\old.png", or the wait before a retry. With
+    // /MT the lines of several threads can run together: a line can hold several of them, and a
+    // path also ends where the next message begins.
+    static const QRegularExpression message(QStringLiteral(
+        "ERROR (\\d+) \\(0x[0-9A-Fa-f]+\\) (Deleting Extra (?:File|Directory) )?"
+        "(.+?)(?=\\t|\\d{4}/\\d\\d/\\d\\d |Waiting \\d+ seconds\\.\\.\\.|$)"
+        "|Waiting \\d+ seconds\\.\\.\\."));
+    for (const QRegularExpressionMatch &match : message.globalMatch(line)) {
+        if (!match.hasCaptured(1)) {
+            // Robocopy tries again, so the last error is not final.
+            m_open.clear();
+            continue;
+        }
+        const QString what = match.captured(3).trimmed();
+        const QString error = QStringLiteral("%1: %2").arg(what, qt_error_string(match.captured(1).toInt()));
+        if (match.hasCaptured(2)) {
+            // Never tried again, and not part of the exit code.
+            if (m_undeletedCount++ == 0) {
+                m_firstUndeleted = error;
+            }
+            continue;
+        }
+        if (m_multithreaded) {
+            // It is unknown which thread waits, but the exit code covers everything inside the
+            // destination folder. It leaves out the folder itself, which is opened first.
+            if (!what.startsWith(QStringLiteral("Accessing "))) {
+                continue;
+            }
+        } else if (m_abandoned.isEmpty()) {
+            m_abandoned = m_open;
+        }
+        m_open = error;
+    }
+}
+
 RobocopyRunner::RobocopyRunner(QObject *parent)
     : QObject(parent)
 {

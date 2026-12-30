@@ -1534,9 +1534,12 @@ Kirigami.ApplicationWindow {
                                         opacity: 0.65
                                     }
                                     Label {
-                                        text: modelData.totalFiles > 1 && modelData.status === "Running"
-                                            ? qsTr("%1 / %2 files").arg(Math.min(modelData.filesStarted, modelData.totalFiles)).arg(modelData.totalFiles)
-                                            : ""
+                                        // The total is known once the source has been listed.
+                                        text: modelData.status !== "Running"
+                                            ? ""
+                                            : modelData.totalFiles > 1
+                                                  ? qsTr("%1 / %2 files").arg(Math.min(modelData.filesStarted, modelData.totalFiles)).arg(modelData.totalFiles)
+                                                  : modelData.totalFiles === 0 && modelData.filesStarted > 1 ? qsTr("%1 files").arg(modelData.filesStarted) : ""
                                         opacity: 0.65
                                     }
                                     Label {
@@ -1564,7 +1567,7 @@ Kirigami.ApplicationWindow {
                                     from: 0
                                     to: 1
                                     value: modelData.progress
-                                    indeterminate: modelData.status === "Running" && modelData.filesStarted === 0
+                                    indeterminate: modelData.status === "Running" && (modelData.filesStarted === 0 || modelData.progress < 0)
                                     background: Rectangle {
                                         implicitHeight: taskProgressBar.implicitHeight
                                         radius: height / 2
@@ -1585,7 +1588,7 @@ Kirigami.ApplicationWindow {
                                             color: modelData.status === "Failed" || modelData.status === "Stopped"
                                                 ? Kirigami.Theme.negativeTextColor : "lightgreen"
                                         }
-                                        // Robocopy has not reported a file yet: a block slides back and forth.
+                                        // No file reported or source not listed yet: a block slides back and forth.
                                         Rectangle {
                                             id: busyBlock
                                             visible: taskProgressBar.indeterminate
@@ -1605,6 +1608,9 @@ Kirigami.ApplicationWindow {
                                 Label {
                                     visible: modelData.message.length > 0
                                     text: modelData.message
+                                    // Why a copy failed ends with a path and its error; keep them readable.
+                                    wrapMode: Text.Wrap
+                                    maximumLineCount: modelData.status === "Failed" ? 3 : 1
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
                                     font.pixelSize: Kirigami.Theme.smallFont.pixelSize

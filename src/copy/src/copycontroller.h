@@ -25,11 +25,10 @@
 #include <QVariantList>
 
 #include "copytargets.h"
+#include "robocopyrunner.h"
 
 #include <atomic>
 #include <memory>
-
-class RobocopyRunner;
 
 // Loads C-Slice copy manifests (*.c-opy.json), maps every output identifier to one or more
 // destination folders (optionally from a saved or library cluster) and copies the files with
@@ -114,6 +113,7 @@ class COpyController : public QObject {
     // Recent throughput of all tasks together, in bytes per second; -1 while unknown.
     Q_PROPERTY(double copyRate READ copyRate NOTIFY copyStatsChanged)
     Q_PROPERTY(qint64 copiedBytes READ copiedBytes NOTIFY copyStatsChanged)
+    // The last lines of the log; the notification follows a moment after the lines.
     Q_PROPERTY(QString logText READ logText NOTIFY logTextChanged)
     // What checkTargets() found: one entry per opened file or folder on this computer
     // ("source" set) and per planned destination, see targets().
@@ -225,6 +225,8 @@ public:
     bool autoStart() const;
     void setAutoStart(bool autoStart);
 
+    // One entry per copy. The source is listed in the background while a copy runs: until that is
+    // done, "progress" is -1 and "totalFiles" and "totalBytes" are 0. A copy can end before it.
     QVariantList tasks() const;
     int failedTaskCount() const;
     int finishedTaskCount() const;
@@ -470,18 +472,15 @@ private:
         QString message;
     };
 
-    // The files a task copies, in the order robocopy visits them: the files of a folder, then
-    // its subfolders depth-first, each in directory order. Robocopy does not list unchanged
-    // files, so the position of a listed file also tells which files it has passed. Only
-    // counted for /MT, which lists files when it queues them and works on several folders at
-    // once, so the position tells nothing there.
-    struct SourceScan {
-        int fileCount = 0;
-        qint64 totalBytes = 0;
-        // Case-folded clean path -> index into fileEnds.
-        QHash<QString, int> fileIndex;
-        // Bytes of all files up to and including each file.
-        QList<qint64> fileEnds;
+    // A listing of a source on a worker thread, for the progress and the time left of the tasks
+    // that copy it. Robocopy does not wait for it.
+    struct SourceListing {
+        int id = 0;
+        COpyTargets::SourceQuery query;
+        // Set when no task needs the listing any more.
+        std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
+        // Null until the listing is finished.
+        QSharedPointer<const COpyTargets::SourceFiles> files;
     };
 
     // (milliseconds since start, bytes copied), one per second over the last rate window.
@@ -501,12 +500,8 @@ private:
         bool skipHidden = false;
         // Only for folders (mirror); an opened single file is always copied.
         bool skipSourceControl = false;
-        // The source is on a node: it is listed on a worker thread, as the task's account,
-        // before robocopy starts (scanning), so a slow node does not hold up the window.
+        // The source is on a node, so it is listed with the task's account.
         bool remoteSource = false;
-        bool scanning = false;
-        // Tells a listing that is still wanted from one of a stopped or retried run.
-        int scanAttempt = 0;
         QString profileName;
         QString profileArguments;
         TaskStatus status = TaskStatus::Pending;
@@ -515,8 +510,8 @@ private:
         int filesStarted = 0;
         QSet<QString> startedFiles;
         double fileProgress = 0.0;
-        // Released when the task ends; the totals stay.
-        QSharedPointer<const SourceScan> scan;
+        // Null until the source is listed. Released when the task ends; the totals stay.
+        QSharedPointer<const COpyTargets::SourceFiles> sourceFiles;
         qint64 totalBytes = 0;
         // Bytes of the files robocopy listed to copy. With /MT it lists files when it queues
         // them, ahead of the copy.
@@ -541,15 +536,12 @@ private:
         qint64 elapsedMs = 0;
         RateSamples rateSamples;
         QString message;
+        RobocopyErrors errors;
         QString outputBuffer;
         RobocopyRunner *process = nullptr;
     };
 
     static QList<Preset> presetsFromJson(const QJsonObject &root);
-    // indexFiles: also keep every file's path and position, for the time-left estimate.
-    // cancel: stops early when set (for listings on worker threads).
-    static QSharedPointer<const SourceScan> scanSource(const QString &source, const QString &pattern, bool recursive, bool skipHidden,
-        bool skipSourceControl, bool indexFiles, const std::atomic_bool *cancel = nullptr);
     static QList<RobocopyProfile> builtInRobocopyProfiles();
 
     void loadSettings();
@@ -605,7 +597,7 @@ private:
     static qint64 taskCopiedBytes(const CopyTask &task);
     // Source bytes robocopy has passed, without the listed bytes still to copy.
     static qint64 taskProcessedBytes(const CopyTask &task);
-    // Estimated bytes the task still has to copy; -1 without a source scan or with /MT.
+    // Estimated bytes the task still has to copy; -1 until the source is listed, or with /MT.
     static qint64 taskRemainingBytes(const CopyTask &task);
     static double taskRate(const CopyTask &task);
     // Bytes per second over the samples, or else the average since start; -1 while unknown.
@@ -618,10 +610,16 @@ private:
     CopyTask *taskById(int id);
     void pumpQueue();
     void startTask(CopyTask &task);
-    // Starts robocopy for a task whose source has been listed.
-    void launchTask(CopyTask &task);
-    void finishScan(int taskId, int attempt, const QSharedPointer<const SourceScan> &scan, const QString &error);
+    static COpyTargets::SourceQuery sourceQuery(const CopyTask &task);
+    // Lists the source of a task in the background, unless that is done or running already.
+    void listSource(CopyTask &task);
+    void finishListing(int listingId, const QSharedPointer<const COpyTargets::SourceFiles> &files);
+    static void setSourceFiles(CopyTask &task, const QSharedPointer<const COpyTargets::SourceFiles> &files);
+    // Ends the listings that no pending or running task needs.
+    void releaseListings();
     void handleTaskOutput(int taskId, const QString &text);
+    // Advances passedBytes to a file that robocopy listed.
+    static void notePassedFile(CopyTask &task, const QString &file);
     void finishTask(int taskId, int exitCode, const QString &failure = QString());
     // Marks sources without pending or running tasks as ready again.
     void releaseFinishedManifests();
@@ -689,7 +687,11 @@ private:
     bool m_running = false;
     int m_nextManifestId = 0;
     int m_nextTaskId = 0;
-    QString m_logText;
+    QStringList m_logLines;
+    // Older lines that were dropped from m_logLines.
+    int m_droppedLogLines = 0;
+    // Showing the log lays all of it out again, so many lines (robocopy errors) share one update.
+    QTimer m_logChangedTimer;
     QTimer m_tasksChangedTimer;
     // Samples the throughput once per second while copying.
     QTimer m_statsTimer;
@@ -704,9 +706,10 @@ private:
     int m_nextTargetId = 0;
     // Set when the controller goes away, so running checks and deletes stop early.
     std::shared_ptr<std::atomic_bool> m_targetsCancelled = std::make_shared<std::atomic_bool>(false);
-    // Set when the controller goes away, so listings of sources on nodes stop early.
-    std::shared_ptr<std::atomic_bool> m_scansCancelled = std::make_shared<std::atomic_bool>(false);
-    // Checks and deletes wait for the network, so they get threads of their own.
+    // Finished and running listings of the sources of the pending and running tasks.
+    QList<SourceListing> m_listings;
+    int m_nextListingId = 0;
+    // Checks, deletes and listings wait for the network, so they get threads of their own.
     QThreadPool m_targetPool;
 };
 

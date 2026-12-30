@@ -17,12 +17,15 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUuid>
 
+#include <atomic>
 #include <memory>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -72,6 +75,19 @@ class CopyControllerTests : public QObject {
             count += entry.toMap().value("skipped").toString().isEmpty();
         }
         return count;
+    }
+
+    // Files of a source as listed for the progress. A copy can end before that listing, so the
+    // totals of a finished task are not certain.
+    static int listedFiles(const COpyTargets::SourceQuery &query)
+    {
+        return COpyTargets::listSource(query, std::atomic_bool(false)).fileCount;
+    }
+
+    // One robocopy profile for all copies. The built-in ones wait five seconds before a retry.
+    static void useRobocopyArguments(COpyController &controller, const QString &arguments)
+    {
+        controller.setRobocopyProfiles({ QVariantMap { { "name", "test" }, { "arguments", arguments } } });
     }
 
     int junction(const QString &link, const QString &target)
@@ -144,9 +160,7 @@ private Q_SLOTS:
             sourceBytes += contents.size();
         }
         for (const QVariant &entry : controller.tasks()) {
-            QCOMPARE(entry.toMap().value("totalFiles").toInt(), 1000);
             QCOMPARE(entry.toMap().value("filesStarted").toInt(), 1000);
-            QCOMPARE(entry.toMap().value("totalBytes").toLongLong(), sourceBytes);
             QCOMPARE(entry.toMap().value("copiedBytes").toLongLong(), sourceBytes);
             QCOMPARE(entry.toMap().value("progress").toDouble(), 1.0);
             QVERIFY(entry.toMap().value("elapsedSeconds").toDouble() > 0.0);
@@ -423,7 +437,7 @@ private Q_SLOTS:
         controller.startCopy();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
-        QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), 1);
+        QCOMPARE(listedFiles({ .folder = path("source") }), 1);
         QCOMPARE(inventory(path("copy")).size(), 1);
         QVERIFY(!QFileInfo::exists(path("copy/linked/foreign.txt")));
         QVERIFY(!QFileInfo::exists(path("copy/cycle")));
@@ -457,7 +471,7 @@ private Q_SLOTS:
         controller.startCopy();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
-        QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), expected);
+        QCOMPARE(listedFiles({ .folder = path("source"), .skipHidden = skipHidden }), expected);
         QCOMPARE(inventory(path("copy")).size(), expected);
     }
 
@@ -489,7 +503,6 @@ private Q_SLOTS:
         controller.startCopy();
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
-        QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), expected);
         QMap<QString, QByteArray> copied = inventory(path("copy"));
         QCOMPARE(copied.take(".svn/entries") == "kept", skipSourceControl);
         QCOMPARE(copied.size(), expected);
@@ -513,7 +526,296 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
         QCOMPARE(inventory(path("copy")).size(), 2);
-        QCOMPARE(controller.tasks().first().toMap().value("totalFiles").toInt(), 1);
+    }
+
+    void listingMatchesRobocopy_data()
+    {
+        QTest::addColumn<QString>("pattern");
+        QTest::addColumn<bool>("skipHidden");
+        QTest::addColumn<bool>("skipSourceControl");
+        QTest::newRow("everything") << "*" << false << false;
+        QTest::newRow("skip-hidden-system") << "*" << true << false;
+        QTest::newRow("skip-source-control") << "*" << false << true;
+        QTest::newRow("name-pattern") << "FRAME?.png" << false << false;
+    }
+
+    void listingMatchesRobocopy()
+    {
+        QFETCH(QString, pattern);
+        QFETCH(bool, skipHidden);
+        QFETCH(bool, skipSourceControl);
+        for (const QString &name : { "movie.mp4", "frame1.png", "Frame2.PNG", "frame10.png", "[3].png", "hidden.txt", "system.txt",
+                 "z/last.txt", "a/b/deep.txt", "a/after-b.txt", "hidden-folder/file.txt", ".git/HEAD", "a/.gitignore" }) {
+            writeFile(path("source/" + name), QByteArray(name.size(), 'x'));
+        }
+        writeFile(path("external/foreign.txt"), "foreign");
+        QCOMPARE(junction(path("source/linked"), path("external")), 0);
+#ifdef Q_OS_WIN
+        QVERIFY(SetFileAttributesW(reinterpret_cast<LPCWSTR>(path("source/hidden.txt").utf16()), FILE_ATTRIBUTE_HIDDEN));
+        QVERIFY(SetFileAttributesW(reinterpret_cast<LPCWSTR>(path("source/system.txt").utf16()), FILE_ATTRIBUTE_SYSTEM));
+        QVERIFY(SetFileAttributesW(reinterpret_cast<LPCWSTR>(path("source/hidden-folder").utf16()), FILE_ATTRIBUTE_HIDDEN));
+#endif
+        const bool recursive = pattern == "*";
+        QStringList arguments { QDir::toNativeSeparators(path("source")), QDir::toNativeSeparators(path("copy")), pattern,
+            "/L", "/XJ", "/BYTES", "/FP", "/NDL", "/NC", "/NP", "/NJH", "/NJS" };
+        COpyTargets::SourceQuery query { .folder = path("source"), .pattern = pattern, .recursive = recursive, .skipHidden = skipHidden, .indexFiles = true };
+        if (recursive) {
+            arguments << "/E";
+        }
+        if (skipHidden) {
+            arguments << "/XA:SH";
+        }
+        if (skipSourceControl) {
+            query.excludedFolders = COpyController::sourceControlFolders();
+            query.excludedFiles = COpyController::sourceControlFiles();
+            arguments << "/XD" << query.excludedFolders << "/XF" << query.excludedFiles;
+        }
+        const COpyTargets::SourceFiles files = COpyTargets::listSource(query, std::atomic_bool(false));
+
+        // The same files, in the same order: the time left depends on both.
+        QProcess robocopy;
+        robocopy.start("robocopy.exe", arguments);
+        QVERIFY(robocopy.waitForFinished(30000));
+        int position = 0;
+        qint64 bytes = 0;
+        for (const QByteArray &line : robocopy.readAllStandardOutput().split('\n')) {
+            const QByteArrayList columns = line.trimmed().split('\t');
+            if (columns.size() < 2) {
+                continue;
+            }
+            const QString file = QString::fromLatin1(columns.last());
+            bytes += columns.at(columns.size() - 2).trimmed().toLongLong();
+            QVERIFY2(files.fileIndex.value(COpyTargets::fileKey(file), -1) == position, qPrintable(file));
+            QCOMPARE(files.fileEnds.at(position), bytes);
+            ++position;
+        }
+        QVERIFY(position > 0);
+        QCOMPARE(files.fileCount, position);
+        QCOMPARE(files.totalBytes, bytes);
+
+        QCOMPARE(COpyTargets::listSource(query, std::atomic_bool(true)).fileCount, 0);
+    }
+
+    void robocopyDoesNotWaitForTheListing_data()
+    {
+        QTest::addColumn<QString>("arguments");
+        QTest::addColumn<bool>("reverse");
+        QTest::newRow("plain") << "/R:60 /W:1 /NDL" << false;
+        QTest::newRow("multithreaded") << "/MT:16 /R:60 /W:1 /NDL /NP" << false;
+        QTest::newRow("reverse") << "/R:60 /W:1 /NDL" << true;
+    }
+
+    void robocopyDoesNotWaitForTheListing()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(QString, arguments);
+        QFETCH(bool, reverse);
+        writeFile(path("nodes/one.json"), R"({"name":"one","ip":"127.0.0.2"})");
+        writeFile(path("cluster.json"), R"({"name":"test-cluster","nodes":{"*":"one"}})");
+        const QString here = path("here/show");
+        const QString onNode = path("on-nodes/one/show");
+        const QString source = reverse ? onNode : here;
+        writeFile(source + "/a.dat", QByteArray(1000, 'a'));
+        writeFile(source + "/b.dat", QByteArray(2000, 'b'));
+        writeFile(source + "/sub/c.dat", QByteArray(3000, 'c'));
+        COpyController controller;
+        useRobocopyArguments(controller, arguments);
+        QVERIFY(controller.importPresets(path("cluster.json")));
+        controller.applyPreset("test-cluster");
+        controller.setSamePath(false);
+        controller.addDestination("*", path("on-nodes/{node}/{folder}"));
+        controller.setReverse(reverse);
+        QVERIFY(controller.addSource(here));
+
+        // Robocopy keeps trying to read this file, so the copy runs until it is released.
+        const QString lockedFile = source + "/b.dat";
+        HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(lockedFile.utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        QVERIFY(lock != INVALID_HANDLE_VALUE);
+        auto unlock = qScopeGuard([lock]() { CloseHandle(lock); });
+        const auto task = [&controller]() { return controller.tasks().first().toMap(); };
+
+        controller.startCopy();
+        for (int run = 0; run < 2; ++run) {
+            QCOMPARE(task().value("status").toString(), QString("Running"));
+            QCOMPARE(task().value("totalFiles").toInt(), 0);
+            QCOMPARE(task().value("progress").toDouble(), -1.0);
+            // The totals follow while robocopy is running.
+            QTRY_COMPARE(task().value("totalFiles").toInt(), 3);
+            QCOMPARE(task().value("status").toString(), QString("Running"));
+            QCOMPARE(task().value("totalBytes").toLongLong(), 6000);
+            // The first run has copied a.dat, so the second one only reports the locked file.
+            QTRY_VERIFY(task().value("filesStarted").toInt() >= 2 - run);
+            QVERIFY(task().value("progress").toDouble() >= 0.0);
+            QVERIFY(task().value("progress").toDouble() < 1.0);
+            if (run == 0) {
+                // A stopped copy is listed again when it is retried.
+                controller.stopCopy();
+                QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+                QCOMPARE(task().value("status").toString(), QString("Stopped"));
+                controller.retryFailed();
+            }
+        }
+
+        // An error that a retry solved is no failure.
+        unlock.dismiss();
+        CloseHandle(lock);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QVERIFY2(task().value("status").toString() == "Done", qPrintable(task().value("message").toString()));
+        QVERIFY(controller.logText().contains("ERROR 32 "));
+        QCOMPARE(inventory(here), inventory(onNode));
+        QCOMPARE(inventory(here).size(), 3);
+#endif
+    }
+
+    void errorsAreReadFromRobocopyOutput()
+    {
+        const auto read = [](bool multithreaded, const QStringList &lines) {
+            RobocopyErrors errors(multithreaded);
+            for (const QString &line : lines) {
+                errors.readLine(line);
+            }
+            return errors;
+        };
+        const QString denied = qt_error_string(5);
+        const QString copying = "2026/12/30 08:51:15 ERROR 32 (0x00000020) Copying File D:\\s\\b.dat";
+        const QString creating = "2026/12/30 08:51:15 ERROR 5 (0x00000005) Creating Destination Directory D:\\d\\sub\\";
+        const QString accessing = "2026/12/30 08:51:15 ERROR 5 (0x00000005) Accessing Destination Directory D:\\d\\";
+        const QString waiting = "Waiting 1 seconds... Retrying...";
+
+        // As robocopy /MT:16 printed them: the lines of its threads ran together.
+        const RobocopyErrors undeleted = read(true, {
+            "*EXTRA File \t\t       1\tD:\\d\\n00\\extra_001.txt2026/12/30 08:51:16 ERROR 32 (0x00000020) Deleting Extra File D:\\d\\n01\\extra_000.txt"
+            "\t  *EXTRA File \t\t       1\tD:\\d\\n02\\extra_000.txt",
+            "New File  \t\t       1\tD:\\s\\n01\\new_001.txt2026/12/30 08:51:16 ERROR 32 (0x00000020) Deleting Extra File D:\\d\\n02\\extra_000.txt"
+            "2026/12/30 08:51:16 ERROR 5 (0x00000005) Deleting Extra Directory D:\\d\\n00\\",
+        });
+        QCOMPARE(undeleted.undeletedCount(), 3);
+        QCOMPARE(undeleted.firstUndeleted(), "D:\\d\\n01\\extra_000.txt: " + qt_error_string(32));
+        QCOMPARE(undeleted.abandoned(), QString());
+
+        // Final unless robocopy waits to try again; the first final error is kept.
+        QCOMPARE(read(false, { copying, waiting }).abandoned(), QString());
+        QCOMPARE(read(false, { creating }).abandoned(), "Creating Destination Directory D:\\d\\sub\\: " + denied);
+        QCOMPARE(read(false, { creating, copying, waiting }).abandoned(), "Creating Destination Directory D:\\d\\sub\\: " + denied);
+        QCOMPARE(read(false, { accessing, waiting, accessing }).abandoned(), "Accessing Destination Directory D:\\d\\: " + denied);
+        QCOMPARE(read(false, { creating }).undeletedCount(), 0);
+        // With /MT only the destination folder itself is missing from the exit code.
+        QCOMPARE(read(true, { copying, creating }).abandoned(), QString());
+        QCOMPARE(read(true, { accessing }).abandoned(), "Accessing Destination Directory D:\\d\\: " + denied);
+        QCOMPARE(read(true, { accessing, "New File  \t\t       1\tD:\\s\\keep.txt" + waiting }).abandoned(), QString());
+    }
+
+    void undeletableExtraFilesFailTheCopy_data()
+    {
+        QTest::addColumn<QString>("arguments");
+        QTest::newRow("plain") << "/R:1 /W:1 /NDL";
+        QTest::newRow("multithreaded") << "/MT:16 /R:1 /W:1 /NDL /NP";
+    }
+
+    void undeletableExtraFilesFailTheCopy()
+    {
+#ifdef Q_OS_WIN
+        QFETCH(QString, arguments);
+        writeFile(path("source/keep.txt"), "keep");
+        writeFile(path("copy/stale.txt"), "stale");
+        std::vector<std::unique_ptr<QFile>> openFiles;
+        for (int i = 0; i < 4; ++i) {
+            const QString name = path(QStringLiteral("copy/dir%1/open%2.txt").arg(i % 2).arg(i));
+            writeFile(name, "open");
+            // Windows does not delete a file that is open.
+            openFiles.push_back(std::make_unique<QFile>(name));
+            QVERIFY(openFiles.back()->open(QIODevice::ReadOnly));
+        }
+        COpyController controller;
+        useRobocopyArguments(controller, arguments);
+        QVERIFY(controller.loadManifest(manifest()));
+        controller.addDestination("*", path("copy"));
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 1);
+        QCOMPARE(controller.tasks().first().toMap().value("status").toString(), QString("Failed"));
+        const QString message = controller.tasks().first().toMap().value("message").toString();
+        const QRegularExpression expected(QStringLiteral("^4 extra item\\(s\\) could not be deleted, first %1\\\\dir\\d+\\\\open\\d+\\.txt: %2 \\(exit code 3\\)$")
+                .arg(QRegularExpression::escape(QDir::toNativeSeparators(path("copy"))), QRegularExpression::escape(qt_error_string(ERROR_SHARING_VIOLATION))),
+            QRegularExpression::CaseInsensitiveOption);
+        QVERIFY2(expected.match(message).hasMatch(), qPrintable(message));
+        // Everything else is copied and deleted.
+        QVERIFY(QFileInfo::exists(path("copy/keep.txt")));
+        QVERIFY(!QFileInfo::exists(path("copy/stale.txt")));
+
+        openFiles.clear();
+        controller.retryFailed();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(controller.tasks().first().toMap().value("status").toString(), QString("Done"));
+        QCOMPARE(inventory(path("copy")), inventory(path("source")));
+#endif
+    }
+
+    void foldersThatRobocopyGivesUpOnFailTheCopy_data()
+    {
+        QTest::addColumn<QString>("arguments");
+        QTest::addColumn<QString>("denied");
+        QTest::addColumn<QString>("message");
+        // Robocopy ends these with an exit code for success.
+        const QString notListed = "not everything was copied: Accessing Destination Directory ";
+        QTest::newRow("destination-not-listed") << "/R:0 /W:1 /NDL" << "RD" << notListed;
+        QTest::newRow("destination-not-listed-after-retry") << "/R:1 /W:1 /NDL" << "RD" << notListed;
+        QTest::newRow("destination-not-listed-multithreaded") << "/MT:16 /R:0 /W:1 /NDL /NP" << "RD" << notListed;
+        QTest::newRow("folder-not-created") << "/R:1 /W:1 /NDL" << "AD" << "not everything was copied: Creating Destination Directory ";
+        // And this one with an exit code for errors.
+        QTest::newRow("folder-not-created-multithreaded") << "/MT:16 /R:0 /W:1 /NDL /NP" << "AD" << "some files could not be copied ";
+    }
+
+    void foldersThatRobocopyGivesUpOnFailTheCopy()
+    {
+        QFETCH(QString, arguments);
+        QFETCH(QString, denied);
+        QFETCH(QString, message);
+        writeFile(path("source/file.txt"), "file");
+        writeFile(path("source/sub/file.txt"), "nested");
+        QVERIFY(QDir().mkpath(path("copy")));
+        // Everyone (S-1-1-0) loses the right to list the folder (RD) or to add folders to it (AD).
+        const QString folder = QDir::toNativeSeparators(path("copy"));
+        auto allow = qScopeGuard([&folder]() { QProcess::execute("icacls.exe", { folder, "/remove:d", "*S-1-1-0" }); });
+        QCOMPARE(QProcess::execute("icacls.exe", { folder, "/deny", "*S-1-1-0:(" + denied + ")" }), 0);
+        COpyController controller;
+        useRobocopyArguments(controller, arguments);
+        QVERIFY(controller.loadManifest(manifest()));
+        controller.addDestination("*", path("copy"));
+        controller.startCopy();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        const QVariantMap task = controller.tasks().first().toMap();
+        QCOMPARE(task.value("status").toString(), QString("Failed"));
+        QVERIFY2(task.value("message").toString().startsWith(message), qPrintable(task.value("message").toString()));
+
+        allow.dismiss();
+        QCOMPARE(QProcess::execute("icacls.exe", { folder, "/remove:d", "*S-1-1-0" }), 0);
+        controller.retryFailed();
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
+        QCOMPARE(controller.failedTaskCount(), 0);
+        QCOMPARE(inventory(path("copy")), inventory(path("source")));
+    }
+
+    void logKeepsItsLastLinesAndUpdatesOnceForMany()
+    {
+        COpyController controller;
+        controller.clearLog();
+        QSignalSpy changed(&controller, &COpyController::logTextChanged);
+        for (int i = 1; i <= 1200; ++i) {
+            QVERIFY(!controller.openPath(path(QStringLiteral("missing%1.txt").arg(i))));
+        }
+        const QStringList lines = controller.logText().split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QCOMPARE(lines.size(), 1001);
+        QCOMPARE(lines.first(), QString("(200 older line(s) are no longer shown)"));
+        QVERIFY(lines.at(1).contains("missing201.txt"));
+        QVERIFY(lines.last().contains("missing1200.txt"));
+        QCOMPARE(changed.count(), 0);
+        QTRY_COMPARE(changed.count(), 1);
+
+        controller.clearLog();
+        QCOMPARE(controller.logText(), QString());
+        QCOMPARE(changed.count(), 2);
     }
 
     void robocopyOutputKeepsAllCharacters()
@@ -631,7 +933,7 @@ private Q_SLOTS:
         QCOMPARE(original.size(), files.size());
         QCOMPARE(inventory(path(destination)), original);
         const QVariantMap task = controller.tasks().first().toMap();
-        QCOMPARE(task.value("totalFiles").toInt(), files.size());
+        QCOMPARE(listedFiles({ .folder = path(source) }), files.size());
         QCOMPARE(task.value("filesStarted").toInt(), files.size());
         QCOMPARE(task.value("progress").toDouble(), 1.0);
     }
@@ -876,6 +1178,30 @@ private Q_SLOTS:
         QVERIFY(controller.tasks().isEmpty());
     }
 
+    void closingEndsRunningCopies()
+    {
+#ifdef Q_OS_WIN
+        writeFile(path("source/locked.dat"), "locked");
+        const QString lockedFile = path("source/locked.dat");
+        const HANDLE lock = CreateFileW(reinterpret_cast<LPCWSTR>(lockedFile.utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        QVERIFY(lock != INVALID_HANDLE_VALUE);
+        auto unlock = qScopeGuard([lock]() { CloseHandle(lock); });
+        {
+            COpyController controller;
+            useRobocopyArguments(controller, "/R:60 /W:1 /NDL");
+            QVERIFY(controller.loadManifest(manifest()));
+            controller.addDestination("*", path("copy"));
+            controller.startCopy();
+            QTRY_VERIFY(controller.logText().contains("ERROR 32 "));
+        }
+        // Robocopy would copy the file at its next try.
+        unlock.dismiss();
+        CloseHandle(lock);
+        QTest::qWait(1500);
+        QVERIFY(!QFileInfo::exists(path("copy/locked.dat")));
+#endif
+    }
+
     void reverseMirrorsFromANodeToThisComputer()
     {
         writeFile(path("nodes/one.json"), R"({"name":"one","ip":"127.0.0.2"})");
@@ -947,11 +1273,8 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.running(), 30000);
         QCOMPARE(controller.failedTaskCount(), 0);
         QCOMPARE(controller.tasks().size(), 2);
-        // The listing on the node gives the totals.
         for (const QVariant &entry : controller.tasks()) {
-            const QVariantMap task = entry.toMap();
-            QCOMPARE(task.value("totalFiles").toInt(), task.value("jobName").toString() == QStringLiteral("show") ? 2 : 1);
-            QCOMPARE(task.value("progress").toDouble(), 1.0);
+            QCOMPARE(entry.toMap().value("progress").toDouble(), 1.0);
         }
         // Mirrored: what the node lacks is gone here, and the node and the other node are untouched.
         QCOMPARE(inventory(path("here/show")), inventory(path("on-nodes/two/show")));
